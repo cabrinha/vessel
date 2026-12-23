@@ -10,18 +10,6 @@
 
 `vessel` is a lean, zero-cluster-testable Kubernetes API client built on Blood's first-party `http` and `yaml` packages, designed to pair naturally with [`vitals`](https://github.com/cabrinha/vitals) (OpenTelemetry).
 
-## Ecosystem
-
-| Package | Purpose |
-| --- | --- |
-| [`vitals`](https://github.com/cabrinha/vitals) | OpenTelemetry (Traces, Metrics, Logs) |
-| **`vessel`** | **Kubernetes client SDK** |
-| `artery` | Kubernetes controller / operator runtime *(planned)* |
-| `pulse` | Health checks and readiness *(planned)* |
-| `plasma` | Distributed caching *(planned)* |
-| `marrow` | Code generation and API schemas *(planned)* |
-| `bloodkube` | Standalone `kubectl` alternative written in Blood *(planned)* |
-
 ## Install
 
 No `--name` flag needed — `vessel` is a valid Blood package identifier:
