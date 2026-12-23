@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/cabrinha/vessel/actions/workflows/ci.yml"><img src="https://github.com/cabrinha/vessel/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/blood-0.0.20-crimson" alt="Blood 0.0.20">
+  <img src="https://img.shields.io/badge/blood-0.0.21-crimson" alt="Blood 0.0.21">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
 </p>
 
@@ -41,7 +41,7 @@ let raw_pods: str = client.list_raw(pods_res, "default", vessel.ListOptions.defa
 - **REST client & watch decoder** ([`src/client.blood`](src/client.blood)): `KubeClient` (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`, `delete_raw`, `get_status_raw`, `patch_status_raw`), `410` → `KubeError.Gone`, JSON `Status` error decoding, and `parse_watch_events(ndjson)`.
 - **Zero-cluster tests** ([`src/vessel_tests.blood`](src/vessel_tests.blood)): runs entirely over `http.Client.Stub`, `std.sys.MemFs`, and fake `std.sys.Env`.
 
-## Known Blood `0.0.20` limitation
+## Known Blood `0.0.21` limitation
 
 `http.Client.Live` / `ClientFetchConfig` does not yet support per-client custom CA bundles or client-certificate mTLS (tracked in [anomalyco/blood#2936](https://github.com/anomalyco/blood/issues/2936)). In-cluster bearer-token auth works via a custom `std.sys.TlsRoots` layer returning `ca.crt`, and local dev works via `kubectl proxy` or a token-based kubeconfig context.
 
