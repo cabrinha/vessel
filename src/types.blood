@@ -1,0 +1,407 @@
+/// Core Kubernetes API types, error taxonomy, URL builders, patch semantics,
+/// and watch event types (`namespace kube`).
+namespace kube
+
+/// Errors returned by `kube` configuration loading, REST calls, and watch decoding.
+@derive(std.Eq, std.Show)
+pub enum KubeError {
+    /// Invalid or incomplete kubeconfig or in-cluster environment configuration.
+    Config { message: str },
+    /// Transport, URL, or header failure from `http.Client`.
+    Http { message: str },
+    /// Non-2xx response from the Kubernetes API server (parsed from `Status` JSON when present).
+    ApiStatus { code: u16, reason: str, message: str, status: str },
+    /// JSON encoding or decoding failure.
+    Json { message: str },
+    /// Filesystem or environment I/O error.
+    Io { message: str },
+    /// HTTP `410 Gone` from the API server (typically an expired `resourceVersion` on list/watch).
+    Gone { message: str },
+}
+
+/// Returns the error's human-readable message.
+pub fn KubeError.message(err: KubeError) -> str {
+    match err {
+        KubeError.Config { message } => message.clone(),
+        KubeError.Http { message } => message.clone(),
+        KubeError.ApiStatus { code, reason, message, .. } => {
+            if reason.len() > 0u64 {
+                "API status $code ($reason): $message"
+            } else {
+                "API status $code: $message"
+            }
+        },
+        KubeError.Json { message } => message.clone(),
+        KubeError.Io { message } => message.clone(),
+        KubeError.Gone { message } => message.clone(),
+    }
+}
+
+/// Whether `err` is an HTTP `410 Gone` (relist required for watch/informer recovery).
+pub fn KubeError.is_gone(err: KubeError) -> bool {
+    err is KubeError.Gone { .. }
+}
+
+/// Whether `err` is an `ApiStatus` with HTTP code `404 Not Found`.
+pub fn KubeError.is_not_found(err: KubeError) -> bool {
+    match err {
+        KubeError.ApiStatus { code, .. } => code == 404u16,
+        _ => false,
+    }
+}
+
+/// Whether `err` is an `ApiStatus` with HTTP code `409 Conflict`.
+pub fn KubeError.is_conflict(err: KubeError) -> bool {
+    match err {
+        KubeError.ApiStatus { code, .. } => code == 409u16,
+        _ => false,
+    }
+}
+
+/// Kubernetes `TypeMeta` (`apiVersion` and `kind`).
+@derive(std.Eq, std.Show)
+pub struct TypeMeta {
+    pub api_version: str = "",
+    pub kind: str = "",
+}
+
+/// Kubernetes `OwnerReference` linking a dependent object to its controller or owner.
+@derive(std.Eq, std.Show)
+pub struct OwnerReference {
+    pub api_version: str = "",
+    pub kind: str = "",
+    pub name: str = "",
+    pub uid: str = "",
+    pub controller: Option<bool> = .None,
+    pub block_owner_deletion: Option<bool> = .None,
+}
+
+/// Kubernetes `ObjectMeta` common to all persisted resources.
+@derive(std.Eq)
+pub struct ObjectMeta {
+    pub name: str = "",
+    pub r#namespace: str = "",
+    pub uid: str = "",
+    pub resource_version: str = "",
+    pub generation: Option<i64> = .None,
+    pub creation_timestamp: str = "",
+    pub deletion_timestamp: str = "",
+    pub labels: Map<str, str> = Map.new<str, str>(),
+    pub annotations: Map<str, str> = Map.new<str, str>(),
+    pub finalizers: Vec<str> = [],
+    pub owner_references: Vec<OwnerReference> = [],
+}
+
+/// Returns a new empty `ObjectMeta`.
+pub fn ObjectMeta.new() -> ObjectMeta {
+    ObjectMeta {}
+}
+
+/// Kubernetes `ListMeta` returned on collection list responses.
+@derive(std.Eq, std.Show)
+pub struct ListMeta {
+    pub resource_version: str = "",
+    pub continue_token: str = "",
+    pub remaining_item_count: Option<i64> = .None,
+}
+
+/// Kubernetes `Status` object returned on API errors and delete responses.
+@derive(std.Eq, std.Show)
+pub struct Status {
+    pub api_version: str = "",
+    pub kind: str = "",
+    pub status: str = "",
+    pub message: str = "",
+    pub reason: str = "",
+    pub code: u16 = 0u16,
+}
+
+/// Parses a Kubernetes `Status` JSON payload using `std.json.Value`.
+pub fn Status.from_json(raw: str) -> Status fails { KubeError } {
+    let v: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        err => fail KubeError.Json { message: std.text.show(err) },
+    }
+    if !v.is_object() {
+        fail KubeError.Json { message: "expected JSON object for Status" }
+    }
+    let api_version: str = json_opt_str(v, "apiVersion")
+    let kind: str = json_opt_str(v, "kind")
+    let status: str = json_opt_str(v, "status")
+    let message: str = json_opt_str(v, "message")
+    let reason: str = json_opt_str(v, "reason")
+    let code: u16 = match v.get_view("code") {
+        .Some(cv) => match cv.as_u64() {
+            .Some(n) => if n <= 65535u64 { n.to_u16() } else { 0u16 },
+            .None => 0u16,
+        },
+        .None => 0u16,
+    }
+    Status { api_version, kind, status, message, reason, code }
+}
+
+priv fn json_opt_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Percent-encodes a query component value per RFC 3986 unreserved characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+pub fn percent_encode_query(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let hex: [u8] = "0123456789ABCDEF"
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        let unreserved: bool =
+            (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+            || c == '.'
+            || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c / 16u8).to_u64()])
+            out.push_byte(hex[(c % 16u8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Query options for Kubernetes list and watch requests.
+@derive(std.Eq, std.Show)
+pub struct ListOptions {
+    pub label_selector: str = "",
+    pub field_selector: str = "",
+    pub resource_version: str = "",
+    pub limit: Option<u64> = .None,
+    pub continue_token: str = "",
+    pub timeout_seconds: Option<u64> = .None,
+    pub watch: bool = false,
+}
+
+/// Returns default empty `ListOptions`.
+pub fn ListOptions.default() -> ListOptions {
+    ListOptions {}
+}
+
+priv fn push_query_param(mut out: str, key: str, value: str) {
+    if out.len() > 0u64 {
+        out.push("&")
+    }
+    out.push(key)
+    out.push("=")
+    out.push(percent_encode_query(value))
+}
+
+/// Encodes non-empty fields as a query string without a leading `?`.
+/// Returns `""` when no options are set.
+pub fn ListOptions.to_query_string(opts: ListOptions) -> str {
+    let out: str = ""
+    if opts.label_selector.len() > 0u64 {
+        push_query_param(mut out, "labelSelector", opts.label_selector)
+    }
+    if opts.field_selector.len() > 0u64 {
+        push_query_param(mut out, "fieldSelector", opts.field_selector)
+    }
+    if opts.resource_version.len() > 0u64 {
+        push_query_param(mut out, "resourceVersion", opts.resource_version)
+    }
+    match opts.limit {
+        .Some(n) => {
+            push_query_param(mut out, "limit", std.text.show(n))
+        },
+        .None => (),
+    }
+    if opts.continue_token.len() > 0u64 {
+        push_query_param(mut out, "continue", opts.continue_token)
+    }
+    match opts.timeout_seconds {
+        .Some(n) => {
+            push_query_param(mut out, "timeoutSeconds", std.text.show(n))
+        },
+        .None => (),
+    }
+    if opts.watch {
+        push_query_param(mut out, "watch", "true")
+    }
+    out
+}
+
+/// Kubernetes PATCH strategy and associated `Content-Type` / query semantics.
+@derive(std.Eq, std.Show)
+pub enum PatchType {
+    /// `application/strategic-merge-patch+json` (built-in core/apps resources).
+    StrategicMerge,
+    /// `application/merge-patch+json` (RFC 7386 JSON Merge Patch; works on CRDs).
+    Merge,
+    /// `application/json-patch+json` (RFC 6902 JSON Patch array).
+    JsonPatch,
+    /// `application/apply-patch+yaml` (Server-Side Apply; requires `fieldManager`).
+    ServerSideApply { field_manager: str, force: bool = false },
+}
+
+/// Exact HTTP `Content-Type` header value for `pt`.
+pub fn PatchType.content_type(pt: PatchType) -> str {
+    match pt {
+        PatchType.StrategicMerge => "application/strategic-merge-patch+json",
+        PatchType.Merge => "application/merge-patch+json",
+        PatchType.JsonPatch => "application/json-patch+json",
+        PatchType.ServerSideApply { .. } => "application/apply-patch+yaml",
+    }
+}
+
+/// Optional URL query string (without leading `?`) required by `pt`.
+/// Only `ServerSideApply` produces query parameters (`fieldManager=...&force=...`).
+pub fn PatchType.query_string(pt: PatchType) -> str {
+    match pt {
+        PatchType.ServerSideApply { field_manager, force } => {
+            let out: str = ""
+            push_query_param(mut out, "fieldManager", field_manager)
+            if force {
+                push_query_param(mut out, "force", "true")
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
+/// Identifies a Kubernetes API resource endpoint (core `/api/<v>` or grouped `/apis/<g>/<v>`).
+@derive(std.Eq, std.Show)
+pub struct ApiResource {
+    pub group: str = "",
+    pub version: str,
+    pub plural: str,
+    pub namespaced: bool = true,
+}
+
+/// Constructs a core-group (`""`) `ApiResource` such as `v1/pods` or `v1/nodes`.
+pub fn ApiResource.core(version: str, plural: str, namespaced: bool) -> ApiResource {
+    ApiResource { group: "", version: version.clone(), plural: plural.clone(), namespaced }
+}
+
+/// Constructs a named-group `ApiResource` such as `apps/v1/deployments`.
+pub fn ApiResource.grouped(group: str, version: str, plural: str, namespaced: bool) -> ApiResource {
+    ApiResource { group: group.clone(), version: version.clone(), plural: plural.clone(), namespaced }
+}
+
+/// API group/version prefix path (`/api/<version>` or `/apis/<group>/<version>`).
+pub fn ApiResource.base_path(res: ApiResource) -> str {
+    if res.group.len() == 0u64 {
+        "/api/${res.version}"
+    } else {
+        "/apis/${res.group}/${res.version}"
+    }
+}
+
+priv fn trim_trailing_slash(base: str) -> str {
+    let b: [u8] = base
+    let end: u64 = b.len()
+    while end > 0u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == b.len() {
+        base.clone()
+    } else {
+        std.text.from_utf8_slice(b[0u64..end]) ?? base.clone()
+    }
+}
+
+/// Builds the REST URL for `res` against `base`.
+/// - When `name` is `""`, returns the collection URL.
+/// - When `res.namespaced` is `true` and `ns` is non-empty, scopes under `/namespaces/<ns>/`.
+/// - When `res.namespaced` is `true` and `ns` is `""`, targets across all namespaces (for list/watch).
+pub fn ApiResource.url(res: ApiResource, base: str, ns: str, name: str) -> str {
+    let root: str = trim_trailing_slash(base)
+    let prefix: str = res.base_path()
+    let ns_part: str = if res.namespaced && ns.len() > 0u64 {
+        "/namespaces/${ns}"
+    } else {
+        ""
+    }
+    if name.len() == 0u64 {
+        "${root}${prefix}${ns_part}/${res.plural}"
+    } else {
+        "${root}${prefix}${ns_part}/${res.plural}/${name}"
+    }
+}
+
+/// Builds the `/status` subresource URL for `res`.
+pub fn ApiResource.status_url(res: ApiResource, base: str, ns: str, name: str) -> str {
+    let item: str = res.url(base, ns, name)
+    "${item}/status"
+}
+
+/// Kind of event emitted by a Kubernetes watch stream.
+@derive(std.Eq, std.Show, Copy)
+pub enum WatchEventKind {
+    Added,
+    Modified,
+    Deleted,
+    Bookmark,
+    Error,
+    Unknown,
+}
+
+/// Maps the JSON `type` string of a Kubernetes watch event onto `WatchEventKind`.
+pub fn WatchEventKind.from_str(s: str) -> WatchEventKind {
+    if s == "ADDED" {
+        .Added
+    } else if s == "MODIFIED" {
+        .Modified
+    } else if s == "DELETED" {
+        .Deleted
+    } else if s == "BOOKMARK" {
+        .Bookmark
+    } else if s == "ERROR" {
+        .Error
+    } else {
+        .Unknown
+    }
+}
+
+/// A single decoded event from a Kubernetes NDJSON watch stream.
+@derive(std.Eq, std.Show)
+pub struct WatchEvent {
+    pub kind: WatchEventKind,
+    /// Original event `type` string from the wire (preserved when `kind == Unknown`).
+    pub event_type: str,
+    /// Raw JSON representation of the event's `object` payload.
+    pub raw_object: str,
+}
+
+/// Decodes `ev.raw_object` into a typed `std.Json` value `T`.
+pub fn WatchEvent.decode_object<T: std.Json>(ev: WatchEvent) -> T fails { KubeError } {
+    try {
+        std.json.decode<T>(ev.raw_object)?
+    } catch {
+        err => fail KubeError.Json { message: std.text.show(err) },
+    }
+}
+
+/// Parses `ev.raw_object` into a dynamic `std.json.Value`.
+pub fn WatchEvent.object_value(ev: WatchEvent) -> std.json.Value fails { KubeError } {
+    try {
+        std.json.Value.parse(ev.raw_object)?
+    } catch {
+        err => fail KubeError.Json { message: std.text.show(err) },
+    }
+}
+
+/// When `ev.kind == WatchEventKind.Error`, decodes `ev.raw_object` as a Kubernetes `Status`.
+pub fn WatchEvent.status_error(ev: WatchEvent) -> Option<Status> fails { KubeError } {
+    if ev.kind is WatchEventKind.Error {
+        .Some(Status.from_json(ev.raw_object)?)
+    } else {
+        .None
+    }
+}

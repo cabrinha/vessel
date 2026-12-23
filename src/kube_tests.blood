@@ -1,0 +1,368 @@
+/// Zero-cluster unit tests for `kube` using `http.Client.Stub`, `std.sys.MemFs`,
+/// and an in-memory `std.sys.Env` layer.
+namespace kube
+
+priv fn test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
+    (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
+}
+
+priv layer TestEnv(move map: std.sys.EnvMap): std.sys.Env {
+    fn var(name: str) -> Option<str> { map.get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { map.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { map.entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "ApiResource URL builders and ListOptions query encoding" {
+    let pods: ApiResource = ApiResource.core("v1", "pods", true)
+    assert pods.base_path() == "/api/v1"
+    assert pods.url("https://k8s.local:6443/", "default", "web-0") == "https://k8s.local:6443/api/v1/namespaces/default/pods/web-0"
+    assert pods.url("https://k8s.local:6443", "prod", "") == "https://k8s.local:6443/api/v1/namespaces/prod/pods"
+    assert pods.url("https://k8s.local:6443", "", "") == "https://k8s.local:6443/api/v1/pods"
+    assert pods.status_url("https://k8s.local:6443", "default", "web-0") == "https://k8s.local:6443/api/v1/namespaces/default/pods/web-0/status"
+
+    let nodes: ApiResource = ApiResource.core("v1", "nodes", false)
+    assert nodes.url("https://k8s.local:6443", "ignored", "node-1") == "https://k8s.local:6443/api/v1/nodes/node-1"
+    assert nodes.url("https://k8s.local:6443", "ignored", "") == "https://k8s.local:6443/api/v1/nodes"
+
+    let deploys: ApiResource = ApiResource.grouped("apps", "v1", "deployments", true)
+    assert deploys.base_path() == "/apis/apps/v1"
+    assert deploys.url("https://k8s.local:6443", "ops", "api") == "https://k8s.local:6443/apis/apps/v1/namespaces/ops/deployments/api"
+    assert deploys.status_url("https://k8s.local:6443", "ops", "api") == "https://k8s.local:6443/apis/apps/v1/namespaces/ops/deployments/api/status"
+
+    let empty_opts: ListOptions = ListOptions.default()
+    assert empty_opts.to_query_string() == ""
+
+    let opts: ListOptions = ListOptions {
+        label_selector: "app=web,env in (prod)",
+        field_selector: "status.phase=Running",
+        resource_version: "42",
+        limit: .Some(50u64),
+        continue_token: "abc+123==",
+        timeout_seconds: .Some(30u64),
+        watch: true,
+    }
+    assert opts.to_query_string() ==
+        "labelSelector=app%3Dweb%2Cenv%20in%20%28prod%29&fieldSelector=status.phase%3DRunning&resourceVersion=42&limit=50&continue=abc%2B123%3D%3D&timeoutSeconds=30&watch=true"
+}
+
+test "KubeConfig.in_cluster loads from MemFs and Env" {
+    provide {
+        std.sys.MemFs,
+        TestEnv(test_env_map([
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+            ("KUBERNETES_SERVICE_PORT", "443"),
+        ])),
+    } {
+        std.sys.Fs.make_dir_all("/var/run/secrets/kubernetes.io/serviceaccount")?
+        std.sys.write_text(IN_CLUSTER_TOKEN_PATH, "sa-secret-token\n")?
+        std.sys.write_text(IN_CLUSTER_NAMESPACE_PATH, "operators\n")?
+        std.sys.write_text(IN_CLUSTER_CA_PATH, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")?
+
+        let cfg: KubeConfig = KubeConfig.in_cluster()?
+        assert cfg.server == "https://10.96.0.1:443"
+        assert cfg.bearer_token == "sa-secret-token"
+        assert cfg.default_namespace == "operators"
+        assert cfg.ca_cert_pem.contains("BEGIN CERTIFICATE")
+        assert cfg.effective_namespace("") == "operators"
+        assert cfg.effective_namespace("kube-system") == "kube-system"
+    }
+
+    provide {
+        std.sys.MemFs,
+        TestEnv(test_env_map([
+            ("KUBERNETES_SERVICE_HOST", "fd00::1"),
+            ("KUBERNETES_SERVICE_PORT", "6443"),
+        ])),
+    } {
+        std.sys.Fs.make_dir_all("/var/run/secrets/kubernetes.io/serviceaccount")?
+        std.sys.write_text(IN_CLUSTER_TOKEN_PATH, "ipv6-token")?
+
+        let cfg: KubeConfig = KubeConfig.in_cluster()?
+        assert cfg.server == "https://[fd00::1]:6443"
+        assert cfg.default_namespace == "default"
+        assert cfg.ca_cert_pem == ""
+    }
+
+    provide {
+        std.sys.MemFs,
+        TestEnv(test_env_map([])),
+    } {
+        let got_err: bool = match (try KubeConfig.in_cluster()) {
+            .Err(KubeError.Config { .. }) => true,
+            _ => false,
+        }
+        assert got_err
+    }
+}
+
+test "KubeConfig.from_yaml parses multi-context kubeconfig and from_env fallback" {
+    // Base64 of "TEST-CA-PEM" with newline wrapping: "VEVT\nVC1DQS1QRU0=\n"
+    let yaml_text: str = """
+apiVersion: v1
+kind: Config
+current-context: prod-admin
+clusters:
+  - name: dev
+    cluster:
+      server: https://dev.k8s.local:6443
+  - name: prod
+    cluster:
+      server: https://prod.k8s.local:6443
+      certificate-authority-data: VEVTVC1DQS1QRU0=
+contexts:
+  - name: dev-ctx
+    context:
+      cluster: dev
+      user: dev-user
+  - name: prod-admin
+    context:
+      cluster: prod
+      user: prod-user
+      namespace: payments
+users:
+  - name: dev-user
+    user:
+      token: dev-tok
+  - name: prod-user
+    user:
+      token: prod-tok-xyz
+"""
+
+    let cfg: KubeConfig = KubeConfig.from_yaml(yaml_text)?
+    assert cfg.server == "https://prod.k8s.local:6443"
+    assert cfg.bearer_token == "prod-tok-xyz"
+    assert cfg.default_namespace == "payments"
+    assert cfg.ca_cert_pem == "TEST-CA-PEM"
+
+    let bad_yaml: str = """
+apiVersion: v1
+kind: Config
+current-context: missing
+contexts: []
+clusters: []
+users: []
+"""
+    let bad_err: bool = match (try KubeConfig.from_yaml(bad_yaml)) {
+        .Err(KubeError.Config { .. }) => true,
+        _ => false,
+    }
+    assert bad_err
+
+    // KubeConfig.from_env() reads KUBECONFIG file and resolves certificate-authority path.
+    let file_ca_yaml: str = """
+apiVersion: v1
+kind: Config
+current-context: local
+clusters:
+  - name: local-cluster
+    cluster:
+      server: https://127.0.0.1:6443
+      certificate-authority: /etc/kube/ca.crt
+contexts:
+  - name: local
+    context:
+      cluster: local-cluster
+      user: local-user
+      namespace: work
+users:
+  - name: local-user
+    user:
+      token: local-token
+"""
+    provide {
+        std.sys.MemFs,
+        TestEnv(test_env_map([("KUBECONFIG", "/etc/kube/config")])),
+    } {
+        std.sys.Fs.make_dir_all("/etc/kube")?
+        std.sys.write_text("/etc/kube/config", file_ca_yaml)?
+        std.sys.write_text("/etc/kube/ca.crt", "LOCAL-CA-PEM")?
+
+        let env_cfg: KubeConfig = KubeConfig.from_env()?
+        assert env_cfg.server == "https://127.0.0.1:6443"
+        assert env_cfg.bearer_token == "local-token"
+        assert env_cfg.default_namespace == "work"
+        assert env_cfg.ca_cert_pem == "LOCAL-CA-PEM"
+    }
+}
+
+test "KubeClient CRUD, PatchType headers, SSA query params, 410 Gone, and Status decoding" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo" },
+            200u16,
+            "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"demo\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods?labelSelector=app%3Ddemo&limit=10" },
+            200u16,
+            "{\"kind\":\"PodList\",\"items\":[]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/api/v1/namespaces/default/pods" },
+            201u16,
+            "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"created\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Put,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo" },
+            200u16,
+            "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"replaced\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Patch,
+            .Target { target: "/api/v1/namespaces/default/pods/demo?fieldManager=blood-op&force=true" },
+            200u16,
+            "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"applied\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Patch,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo" },
+            200u16,
+            "{\"kind\":\"Pod\",\"metadata\":{\"name\":\"merged\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Delete,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo" },
+            200u16,
+            "{\"kind\":\"Status\",\"status\":\"Success\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo/status" },
+            200u16,
+            "{\"status\":{\"phase\":\"Running\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Patch,
+            .Exact { path: "/api/v1/namespaces/default/pods/demo/status" },
+            200u16,
+            "{\"status\":{\"phase\":\"Succeeded\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods?resourceVersion=1&watch=true" },
+            410u16,
+            "{\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"too old resource version: 1 (100)\",\"reason\":\"Expired\",\"code\":410}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/default/pods/missing" },
+            404u16,
+            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"message\":\"pods \\\"missing\\\" not found\",\"reason\":\"NotFound\",\"code\":404}",
+        ))
+
+    let kube_cfg: KubeConfig = KubeConfig {
+        server: "https://k8s.stub:6443",
+        bearer_token: "tok-123",
+        default_namespace: "default",
+        timeout_ms: 5_000u64,
+    }
+    let client: KubeClient = KubeClient.new(kube_cfg)
+    let pods: ApiResource = ApiResource.core("v1", "pods", true)
+
+    provide {
+        http.Client.Stub(move stub_cfg),
+    } {
+        assert client.get_raw(pods, "default", "demo")?.contains("\"name\":\"demo\"")
+
+        let list_body: str = client.list_raw(pods, "default", ListOptions {
+            label_selector: "app=demo",
+            limit: .Some(10u64),
+        })?
+        assert list_body.contains("PodList")
+
+        assert client.create_raw(pods, "default", "{\"kind\":\"Pod\"}")?.contains("created")
+        assert client.replace_raw(pods, "default", "demo", "{\"kind\":\"Pod\"}")?.contains("replaced")
+
+        let ssa: PatchType = .ServerSideApply { field_manager: "blood-op", force: true }
+        assert client.patch_raw(pods, "default", "demo", ssa, "metadata: {}")?.contains("applied")
+
+        assert client.patch_raw(pods, "default", "demo", .Merge, "{\"metadata\":{}}")?.contains("merged")
+        assert client.delete_raw(pods, "default", "demo")?.contains("Success")
+        assert client.get_status_raw(pods, "default", "demo")?.contains("Running")
+        assert client.patch_status_raw(pods, "default", "demo", .StrategicMerge, "{\"status\":{}}")?.contains("Succeeded")
+
+        // Verify recorded request headers (Authorization + PatchType Content-Type).
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 9u64
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer tok-123")
+        assert reqs[4u64].headers.get("Content-Type") == .Some("application/apply-patch+yaml")
+        assert reqs[5u64].headers.get("Content-Type") == .Some("application/merge-patch+json")
+        assert reqs[8u64].headers.get("Content-Type") == .Some("application/strategic-merge-patch+json")
+
+        // 410 Gone -> KubeError.Gone
+        let gone_ok: bool = false
+        try {
+            let _ = client.list_raw(pods, "default", ListOptions {
+                resource_version: "1",
+                watch: true,
+            })?
+        } catch {
+            err => {
+                gone_ok = err.is_gone()
+                assert err.message().contains("too old resource version")
+            },
+        }
+        assert gone_ok
+
+        // 404 NotFound -> KubeError.ApiStatus
+        let nf_ok: bool = false
+        try {
+            let _ = client.get_raw(pods, "default", "missing")?
+        } catch {
+            err => {
+                nf_ok = err.is_not_found()
+                assert err.message().contains("NotFound")
+            },
+        }
+        assert nf_ok
+    }
+
+    assert PatchType.JsonPatch.content_type() == "application/json-patch+json"
+    assert PatchType.Merge.content_type() == "application/merge-patch+json"
+    assert PatchType.StrategicMerge.content_type() == "application/strategic-merge-patch+json"
+    assert PatchType.ServerSideApply { field_manager: "mgr", force: false }.query_string() == "fieldManager=mgr"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct MiniPod {
+    pub kind: str,
+    pub name: str,
+}
+
+test "parse_watch_events decodes ADDED, MODIFIED, DELETED, BOOKMARK, and ERROR" {
+    let ndjson: str = """
+{"type":"ADDED","object":{"kind":"Pod","name":"a"}}
+
+{"type":"MODIFIED","object":{"kind":"Pod","name":"a"}}
+{"type":"DELETED","object":{"kind":"Pod","name":"a"}}
+{"type":"BOOKMARK","object":{"kind":"Pod","name":"bm"}}
+{"type":"ERROR","object":{"kind":"Status","status":"Failure","message":"expired","reason":"Expired","code":410}}
+"""
+    let events: Vec<WatchEvent> = parse_watch_events(ndjson)?
+    assert events.len() == 5u64
+    assert events[0u64].kind == .Added
+    assert events[1u64].kind == .Modified
+    assert events[2u64].kind == .Deleted
+    assert events[3u64].kind == .Bookmark
+    assert events[4u64].kind == .Error
+
+    let added_pod: MiniPod = events[0u64].decode_object<MiniPod>()?
+    assert added_pod == MiniPod { kind: "Pod", name: "a" }
+
+    let st_opt: Option<Status> = events[4u64].status_error()?
+    match st_opt {
+        .Some(st) => {
+            assert st.code == 410u16
+            assert st.reason == "Expired"
+            assert st.message == "expired"
+        },
+        .None => assert false,
+    }
+}

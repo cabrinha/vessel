@@ -1,0 +1,307 @@
+/// Kubernetes client configuration loaders (`namespace kube`).
+///
+/// Supports:
+/// - In-cluster service account config (`KubeConfig.in_cluster`) via `std.sys.Env` + `std.sys.Fs`
+/// - Standard kubeconfig YAML parsing (`KubeConfig.from_yaml` / `KubeConfig.from_yaml_with_fs`)
+///   built on Blood's `yaml` package
+/// - Automatic environment selection (`KubeConfig.from_env`)
+///
+/// Note (Blood `0.0.19` constraint): `ca_cert_pem` is parsed and preserved on `KubeConfig` for
+/// completeness and future transport support, but `http.Client.Live` / `http.ClientFetch` currently
+/// load TLS trust anchors only from `std.sys.TlsRoots` (`tls.TrustStore.system()`). Custom CA PEM
+/// bundles and client-certificate mTLS are not yet exposed on `http.ClientFetchConfig`.
+namespace kube
+
+/// Standard Kubernetes in-cluster bearer token path.
+pub const IN_CLUSTER_TOKEN_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+/// Standard Kubernetes in-cluster default namespace path.
+pub const IN_CLUSTER_NAMESPACE_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+/// Standard Kubernetes in-cluster CA certificate PEM path.
+pub const IN_CLUSTER_CA_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+/// Default per-request timeout in milliseconds (30 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+
+/// Connection and authentication parameters for `KubeClient`.
+@derive(std.Eq, std.Show)
+pub struct KubeConfig {
+    /// API server base URL (e.g. `https://10.96.0.1:443`).
+    pub server: str,
+    /// Optional bearer token sent as `Authorization: Bearer <token>`.
+    pub bearer_token: str = "",
+    /// Optional cluster CA certificate bundle in PEM format.
+    pub ca_cert_pem: str = "",
+    /// Default namespace when a namespaced call omits one (empty defaults to `"default"` on read).
+    pub default_namespace: str = "default",
+    /// Per-request timeout in milliseconds (`0` uses `http.ClientTimeout.default()`).
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+}
+
+/// Returns a `KubeConfig` targeting `server` with default timeout and namespace.
+pub fn KubeConfig.new(server: str) -> KubeConfig {
+    KubeConfig { server: server.clone() }
+}
+
+/// Returns the effective namespace: `explicit` when non-empty, otherwise `cfg.default_namespace`.
+pub fn KubeConfig.effective_namespace(cfg: KubeConfig, explicit: str) -> str {
+    if explicit.len() > 0u64 {
+        explicit.clone()
+    } else if cfg.default_namespace.len() > 0u64 {
+        cfg.default_namespace.clone()
+    } else {
+        "default"
+    }
+}
+
+/// Formats an IPv6 host literal with brackets if not already bracketed.
+priv fn format_host_port(host: str, port: str) -> str {
+    let needs_brackets: bool = host.contains(":") && !host.starts_with("[")
+    if needs_brackets {
+        "https://[${host}]:${port}"
+    } else {
+        "https://${host}:${port}"
+    }
+}
+
+priv fn read_required_text(path: str) -> str needs { std.sys.Fs } fails { KubeError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail KubeError.Io { message: "failed to read $path: ${std.text.show(kind)}" },
+        std.Malformed { at } => fail KubeError.Io { message: "invalid UTF-8 in $path at byte $at" },
+    }
+}
+
+priv fn read_optional_text(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+/// Loads Kubernetes in-cluster configuration from environment variables and the mounted
+/// service-account directory using `std.sys.Env` and `std.sys.Fs`.
+///
+/// Reads:
+/// - `KUBERNETES_SERVICE_HOST` (required)
+/// - `KUBERNETES_SERVICE_PORT` (required)
+/// - `/var/run/secrets/kubernetes.io/serviceaccount/token` (required)
+/// - `/var/run/secrets/kubernetes.io/serviceaccount/namespace` (optional, defaults to `"default"`)
+/// - `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` (optional)
+pub fn KubeConfig.in_cluster() -> KubeConfig needs { std.sys.Env, std.sys.Fs } fails { KubeError } {
+    let host: str = match std.sys.Env.var("KUBERNETES_SERVICE_HOST") {
+        .Some(v) => v.trim(),
+        .None => fail KubeError.Config { message: "missing KUBERNETES_SERVICE_HOST" },
+    }
+    if host.len() == 0u64 {
+        fail KubeError.Config { message: "empty KUBERNETES_SERVICE_HOST" }
+    }
+    let port: str = match std.sys.Env.var("KUBERNETES_SERVICE_PORT") {
+        .Some(v) => v.trim(),
+        .None => fail KubeError.Config { message: "missing KUBERNETES_SERVICE_PORT" },
+    }
+    if port.len() == 0u64 {
+        fail KubeError.Config { message: "empty KUBERNETES_SERVICE_PORT" }
+    }
+    let server: str = format_host_port(host, port)
+    let token: str = read_required_text(IN_CLUSTER_TOKEN_PATH)?.trim()
+    if token.len() == 0u64 {
+        fail KubeError.Config { message: "empty service account token at $IN_CLUSTER_TOKEN_PATH" }
+    }
+    let raw_ns: str = read_optional_text(IN_CLUSTER_NAMESPACE_PATH).trim()
+    let default_namespace: str = if raw_ns.len() > 0u64 { raw_ns } else { "default" }
+    let ca_cert_pem: str = read_optional_text(IN_CLUSTER_CA_PATH)
+    KubeConfig {
+        server,
+        bearer_token: token,
+        ca_cert_pem,
+        default_namespace,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+}
+
+/// Strips ASCII whitespace from base64 text and decodes it as UTF-8 PEM text.
+priv fn decode_base64_pem(b64_text: str) -> str fails { KubeError } {
+    let src: [u8] = b64_text
+    let compact: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let c: u8 = src[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+            compact.push_byte(c)
+        }
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(compact.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        err => fail KubeError.Config { message: "invalid base64 certificate-authority-data: ${std.text.show(err)}" },
+    }
+    try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        err => fail KubeError.Config { message: "certificate-authority-data is not valid UTF-8: ${std.text.show(err)}" },
+    }
+}
+
+priv fn yaml_str_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    let id: yaml.NodeId = doc.get(map_id, key) ?? return .None
+    doc.as_str(id)
+}
+
+/// Searches a kubeconfig sequence (`contexts`, `clusters`, or `users`) for an entry whose `name`
+/// matches `target_name`, returning that entry's nested sub-mapping (`context`, `cluster`, or `user`).
+priv fn find_named_entry(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    list_key: str,
+    target_name: str,
+    nested_key: str,
+) -> Option<yaml.NodeId> {
+    let list_id: yaml.NodeId = doc.get(root, list_key) ?? return .None
+    let n: u64 = doc.child_count(list_id)
+    for i in 0u64..n {
+        let item_id: yaml.NodeId = match doc.at(list_id, i) {
+            .Some(id) => id,
+            .None => continue,
+        }
+        let item_name: str = match yaml_str_field(doc, item_id, "name") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if item_name == target_name {
+            return doc.get(item_id, nested_key)
+        }
+    }
+    .None
+}
+
+/// Parsed kubeconfig fields before optional filesystem resolution of `certificate-authority`.
+priv struct ParsedKubeYaml {
+    priv config: KubeConfig,
+    priv ca_path: str,
+}
+
+priv fn parse_kubeconfig_yaml(yaml_text: str) -> ParsedKubeYaml fails { KubeError } {
+    let doc: yaml.Doc = try {
+        yaml.parse(yaml_text)?
+    } catch {
+        err => fail KubeError.Config { message: "invalid kubeconfig YAML: ${std.text.show(err)}" },
+    }
+    let root: yaml.NodeId = match doc.root_id() {
+        .Some(id) => id,
+        .None => fail KubeError.Config { message: "empty kubeconfig YAML" },
+    }
+    let current_context: str = match yaml_str_field(doc, root, "current-context") {
+        .Some(s) => s.trim(),
+        .None => fail KubeError.Config { message: "kubeconfig missing current-context" },
+    }
+    if current_context.len() == 0u64 {
+        fail KubeError.Config { message: "kubeconfig has empty current-context" }
+    }
+    let ctx_id: yaml.NodeId = match find_named_entry(doc, root, "contexts", current_context, "context") {
+        .Some(id) => id,
+        .None => fail KubeError.Config { message: "kubeconfig context '$current_context' not found" },
+    }
+    let cluster_name: str = match yaml_str_field(doc, ctx_id, "cluster") {
+        .Some(s) => s.trim(),
+        .None => fail KubeError.Config { message: "context '$current_context' missing cluster" },
+    }
+    let user_name: str = match yaml_str_field(doc, ctx_id, "user") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let ns_raw: str = match yaml_str_field(doc, ctx_id, "namespace") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let default_namespace: str = if ns_raw.len() > 0u64 { ns_raw } else { "default" }
+
+    let cluster_id: yaml.NodeId = match find_named_entry(doc, root, "clusters", cluster_name, "cluster") {
+        .Some(id) => id,
+        .None => fail KubeError.Config { message: "kubeconfig cluster '$cluster_name' not found" },
+    }
+    let server: str = match yaml_str_field(doc, cluster_id, "server") {
+        .Some(s) => s.trim(),
+        .None => fail KubeError.Config { message: "cluster '$cluster_name' missing server" },
+    }
+    if server.len() == 0u64 {
+        fail KubeError.Config { message: "cluster '$cluster_name' has empty server" }
+    }
+
+    let ca_cert_pem: str = match yaml_str_field(doc, cluster_id, "certificate-authority-data") {
+        .Some(b64) => {
+            if b64.trim().len() > 0u64 {
+                decode_base64_pem(b64)?
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+    let ca_path: str = if ca_cert_pem.len() == 0u64 {
+        match yaml_str_field(doc, cluster_id, "certificate-authority") {
+            .Some(p) => p.trim(),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+
+    let bearer_token: str = if user_name.len() > 0u64 {
+        match find_named_entry(doc, root, "users", user_name, "user") {
+            .Some(user_id) => match yaml_str_field(doc, user_id, "token") {
+                .Some(t) => t.trim(),
+                .None => "",
+            },
+            .None => "",
+        }
+    } else {
+        ""
+    }
+
+    ParsedKubeYaml {
+        config: KubeConfig {
+            server,
+            bearer_token,
+            ca_cert_pem,
+            default_namespace,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        },
+        ca_path,
+    }
+}
+
+/// Parses a standard Kubernetes kubeconfig YAML document without filesystem access.
+///
+/// Extracts `current-context`, resolving its `context`, `cluster` (`server`,
+/// `certificate-authority-data` base64-decoded to PEM), `user` (`token`), and `namespace`.
+/// When `certificate-authority` (a file path) is specified instead of inline data, use
+/// `KubeConfig.from_yaml_with_fs` to read the PEM bundle from disk.
+pub fn KubeConfig.from_yaml(yaml_text: str) -> KubeConfig fails { KubeError } {
+    parse_kubeconfig_yaml(yaml_text)?.config
+}
+
+/// Parses a kubeconfig YAML document and loads `certificate-authority` from `std.sys.Fs`
+/// when `certificate-authority-data` is absent.
+pub fn KubeConfig.from_yaml_with_fs(yaml_text: str) -> KubeConfig needs { std.sys.Fs } fails { KubeError } {
+    let parsed: ParsedKubeYaml = parse_kubeconfig_yaml(yaml_text)?
+    let cfg: KubeConfig = parsed.config
+    if cfg.ca_cert_pem.len() == 0u64 && parsed.ca_path.len() > 0u64 {
+        cfg.ca_cert_pem = read_optional_text(parsed.ca_path)
+    }
+    cfg
+}
+
+/// Loads `KubeConfig` from the `KUBECONFIG` environment variable path when set and non-empty;
+/// otherwise falls back to `KubeConfig.in_cluster()`.
+pub fn KubeConfig.from_env() -> KubeConfig needs { std.sys.Env, std.sys.Fs } fails { KubeError } {
+    match std.sys.Env.var("KUBECONFIG") {
+        .Some(raw_path) => {
+            let path: str = raw_path.trim()
+            if path.len() > 0u64 {
+                let text: str = read_required_text(path)?
+                return KubeConfig.from_yaml_with_fs(text)?
+            }
+            KubeConfig.in_cluster()?
+        },
+        .None => KubeConfig.in_cluster()?,
+    }
+}

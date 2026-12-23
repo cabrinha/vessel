@@ -1,0 +1,335 @@
+/// Kubernetes REST client and NDJSON watch event decoder (`namespace kube`).
+///
+/// Phase 1 (implemented here):
+/// - Raw CRUD operations (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`,
+///   `delete_raw`) plus `/status` subresource helpers (`get_status_raw`, `patch_status_raw`).
+/// - HTTP `410 Gone` mapped to `KubeError.Gone` for watch/informer relist recovery.
+/// - Non-2xx `Status` JSON decoding into `KubeError.ApiStatus`.
+/// - Line-delimited JSON watch decoder (`parse_watch_events`).
+///
+/// Roadmap:
+/// - Phase 2: Streaming watch loop using `http.Client.open` / `read_body` with automatic
+///   `resourceVersion` bookmark tracking, exponential backoff, and `410 Gone` relist recovery,
+///   feeding an in-memory informer cache.
+/// - Phase 3: `Reconciler` controller runtime with workqueue deduplication, requeue semantics,
+///   finalizer helpers, and `vitals` (OTel) metrics/traces/logs integration.
+namespace kube
+
+/// Kubernetes REST API client wrapping `KubeConfig`.
+/// All network calls route through Blood's `http.Client` service so tests can use
+/// `http.Client.Stub` without a live cluster.
+@derive(std.Eq, std.Show)
+pub struct KubeClient {
+    pub config: KubeConfig,
+}
+
+/// Constructs a `KubeClient` for `config`.
+pub fn KubeClient.new(config: KubeConfig) -> KubeClient {
+    KubeClient { config: config.clone() }
+}
+
+priv fn apply_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    if timeout_ms == 0u64 {
+        http.ClientTimeout.default()
+    } else {
+        http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }
+    }
+}
+
+priv fn build_request(
+    client: KubeClient,
+    method: http.Method,
+    url: str,
+) -> http.ClientRequest fails { KubeError } {
+    let req: http.ClientRequest = http.ClientRequest.new(method, url)
+        .with_timeout(apply_timeout(client.config.timeout_ms))
+    req = try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        err => fail KubeError.Http { message: std.text.show(err) },
+    }
+    if client.config.bearer_token.len() > 0u64 {
+        req = try {
+            req.with_bearer(client.config.bearer_token)?
+        } catch {
+            err => fail KubeError.Http { message: std.text.show(err) },
+        }
+    }
+    req
+}
+
+priv fn map_api_error(status_code: u16, body_text: str) -> KubeError {
+    if status_code == 410u16 {
+        let msg: str = match (try Status.from_json(body_text)) {
+            .Ok(st) => {
+                if st.message.len() > 0u64 { st.message } else { body_text.clone() }
+            },
+            .Err(_) => body_text.clone(),
+        }
+        return KubeError.Gone { message: msg }
+    }
+    match (try Status.from_json(body_text)) {
+        .Ok(st) => KubeError.ApiStatus {
+            code: if st.code > 0u16 { st.code } else { status_code },
+            reason: st.reason,
+            message: if st.message.len() > 0u64 { st.message } else { body_text.clone() },
+            status: st.status,
+        },
+        .Err(_) => KubeError.ApiStatus {
+            code: status_code,
+            reason: "",
+            message: body_text.clone(),
+            status: "Failure",
+        },
+    }
+}
+
+priv fn send_request(req: http.ClientRequest) -> str needs { http.Client } fails { KubeError } {
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail KubeError.Http { message: err.describe() },
+    }
+    let body_text: str = try {
+        resp.text()?
+    } catch {
+        err => fail KubeError.Http { message: err.describe() },
+    }
+    if resp.is_ok() {
+        return body_text
+    }
+    fail map_api_error(resp.status, body_text)
+}
+
+priv fn append_query(url: str, query: str) -> str {
+    if query.len() == 0u64 {
+        url.clone()
+    } else {
+        "${url}?${query}"
+    }
+}
+
+priv fn with_patch_headers_and_body(
+    move req: http.ClientRequest,
+    patch_type: PatchType,
+    body_json: str,
+) -> http.ClientRequest fails { KubeError } {
+    let ct: str = patch_type.content_type()
+    let req2: http.ClientRequest = try {
+        req.with_header("Content-Type", ct)?
+    } catch {
+        err => fail KubeError.Http { message: std.text.show(err) },
+    }
+    req2.with_text_body(body_json)
+}
+
+/// Fetches a single resource object as raw JSON (`GET`).
+pub fn KubeClient.get_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let url: str = res.url(client.config.server, ns, name)
+    let req: http.ClientRequest = build_request(client, .Get, url)?
+    send_request(req)?
+}
+
+/// Lists resources matching `opts` as raw JSON (`GET`).
+/// Pass `ns = ""` on a namespaced resource to list across all namespaces.
+pub fn KubeClient.list_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    opts: ListOptions,
+) -> str needs { http.Client } fails { KubeError } {
+    let base_url: str = res.url(client.config.server, ns, "")
+    let url: str = append_query(base_url, opts.to_query_string())
+    let req: http.ClientRequest = build_request(client, .Get, url)?
+    send_request(req)?
+}
+
+/// Creates a resource from `body_json` (`POST`).
+pub fn KubeClient.create_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    body_json: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let url: str = res.url(client.config.server, ns, "")
+    let req: http.ClientRequest = build_request(client, .Post, url)?
+        .with_json_body(body_json)
+    send_request(req)?
+}
+
+/// Replaces an existing resource with `body_json` (`PUT`).
+pub fn KubeClient.replace_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+    body_json: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let url: str = res.url(client.config.server, ns, name)
+    let req: http.ClientRequest = build_request(client, .Put, url)?
+        .with_json_body(body_json)
+    send_request(req)?
+}
+
+/// Patches an existing resource using `patch_type` (`PATCH`).
+/// For `PatchType.ServerSideApply`, appends `fieldManager` (and `force=true` when requested)
+/// and sends `Content-Type: application/apply-patch+yaml`.
+pub fn KubeClient.patch_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+    patch_type: PatchType,
+    body_json: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let base_url: str = res.url(client.config.server, ns, name)
+    let url: str = append_query(base_url, patch_type.query_string())
+    let req: http.ClientRequest = build_request(client, .Patch, url)?
+    let req2: http.ClientRequest = with_patch_headers_and_body(move req, patch_type, body_json)?
+    send_request(req2)?
+}
+
+/// Deletes a resource by name (`DELETE`).
+pub fn KubeClient.delete_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let url: str = res.url(client.config.server, ns, name)
+    let req: http.ClientRequest = build_request(client, .Delete, url)?
+    send_request(req)?
+}
+
+/// Fetches a resource's `/status` subresource as raw JSON (`GET`).
+pub fn KubeClient.get_status_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let url: str = res.status_url(client.config.server, ns, name)
+    let req: http.ClientRequest = build_request(client, .Get, url)?
+    send_request(req)?
+}
+
+/// Patches a resource's `/status` subresource using `patch_type` (`PATCH`).
+pub fn KubeClient.patch_status_raw(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    name: str,
+    patch_type: PatchType,
+    body_json: str,
+) -> str needs { http.Client } fails { KubeError } {
+    let base_url: str = res.status_url(client.config.server, ns, name)
+    let url: str = append_query(base_url, patch_type.query_string())
+    let req: http.ClientRequest = build_request(client, .Patch, url)?
+    let req2: http.ClientRequest = with_patch_headers_and_body(move req, patch_type, body_json)?
+    send_request(req2)?
+}
+
+/// Extracts the exact raw JSON slice for the `"object"` field of a watch event JSON line.
+priv fn extract_watch_object_raw(line_bytes: [u8]) -> str fails { KubeError } {
+    let n: u64 = line_bytes.len()
+    let at: u64 = std.json.skip_ws(line_bytes, 0u64)
+    if at >= n || line_bytes[at] != '{' {
+        fail KubeError.Json { message: "watch event must be a JSON object" }
+    }
+    at += 1u64
+    at = std.json.skip_ws(line_bytes, at)
+    while at < n && line_bytes[at] != '}' {
+        let key_start: u64 = at
+        if line_bytes[at] != '"' {
+            fail KubeError.Json { message: "expected JSON object key string in watch event" }
+        }
+        try {
+            std.json.skip_value(line_bytes, mut at)?
+        } catch {
+            err => fail KubeError.Json { message: std.text.show(err) },
+        }
+        let key_raw: str = try {
+            std.text.from_utf8_slice(line_bytes[key_start..at])?
+        } catch {
+            err => fail KubeError.Json { message: std.text.show(err) },
+        }
+        let key: str = try {
+            std.json.decode<str>(key_raw)?
+        } catch {
+            err => fail KubeError.Json { message: std.text.show(err) },
+        }
+        at = std.json.skip_ws(line_bytes, at)
+        if at >= n || line_bytes[at] != ':' {
+            fail KubeError.Json { message: "expected ':' after watch event key '$key'" }
+        }
+        at = std.json.skip_ws(line_bytes, at + 1u64)
+        let val_start: u64 = at
+        try {
+            std.json.skip_value(line_bytes, mut at)?
+        } catch {
+            err => fail KubeError.Json { message: std.text.show(err) },
+        }
+        if key == "object" {
+            return try {
+                std.text.from_utf8_slice(line_bytes[val_start..at])?
+            } catch {
+                err => fail KubeError.Json { message: std.text.show(err) },
+            }
+        }
+        at = std.json.skip_ws(line_bytes, at)
+        if at < n && line_bytes[at] == ',' {
+            at = std.json.skip_ws(line_bytes, at + 1u64)
+        }
+    }
+    fail KubeError.Json { message: "watch event missing 'object' field" }
+}
+
+/// Decodes a Kubernetes NDJSON (line-delimited JSON) watch stream buffer into `Vec<WatchEvent>`.
+///
+/// Empty and whitespace-only lines are skipped. Each non-empty line must be a JSON object with
+/// string `"type"` and JSON value `"object"` fields; the `"object"` payload is preserved verbatim
+/// as `raw_object` for zero-re-encoding inspection or typed decoding via `WatchEvent.decode_object`.
+pub fn parse_watch_events(ndjson: [u8]) -> Vec<WatchEvent> fails { KubeError } {
+    let text: str = try {
+        std.text.from_utf8_slice(ndjson)?
+    } catch {
+        err => fail KubeError.Json { message: "watch stream is not valid UTF-8: ${std.text.show(err)}" },
+    }
+    let lines: Vec<str> = text.lines()
+    let events: Vec<WatchEvent> = []
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        let v: std.json.Value = try {
+            std.json.Value.parse(line)?
+        } catch {
+            err => fail KubeError.Json { message: "invalid watch event JSON: ${std.text.show(err)}" },
+        }
+        let event_type: str = match v.get_view("type") {
+            .Some(tv) => match tv.as_str() {
+                .Some(s) => s,
+                .None => fail KubeError.Json { message: "watch event 'type' must be a string" },
+            },
+            .None => fail KubeError.Json { message: "watch event missing 'type' field" },
+        }
+        let raw_object: str = extract_watch_object_raw(line)?
+        events.push(WatchEvent {
+            kind: WatchEventKind.from_str(event_type),
+            event_type,
+            raw_object,
+        })
+    }
+    events
+}
