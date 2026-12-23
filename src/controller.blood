@@ -1,0 +1,153 @@
+/// Minimal controller reconcile primitives and deduplicating workqueue (`namespace vessel`).
+///
+/// Designed for level-triggered, idempotent reconcilers: enqueue object keys,
+/// dequeue in FIFO order without duplicate in-flight entries, and apply bounded
+/// exponential backoff on transient failures.
+namespace vessel
+
+/// Identifies a single Kubernetes object to reconcile.
+/// For cluster-scoped objects, `r#namespace` is `""`.
+@derive(std.Eq, std.Show)
+pub struct WorkKey {
+    pub r#namespace: str = "",
+    pub name: str = "",
+}
+
+/// Constructs a `WorkKey` from namespace and name.
+pub fn WorkKey.new(ns: str, name: str) -> WorkKey {
+    WorkKey { r#namespace: ns.clone(), name: name.clone() }
+}
+
+/// Constructs a `WorkKey` from an `ObjectMeta`.
+pub fn WorkKey.from_meta(meta: ObjectMeta) -> WorkKey {
+    WorkKey { r#namespace: meta.r#namespace.clone(), name: meta.name.clone() }
+}
+
+/// Returns `"<namespace>/<name>"` for namespaced objects, or `"<name>"` when cluster-scoped.
+pub fn WorkKey.key_string(key: WorkKey) -> str {
+    if key.r#namespace.len() == 0u64 {
+        key.name.clone()
+    } else {
+        "${key.r#namespace}/${key.name}"
+    }
+}
+
+/// Outcome returned by a controller reconcile step.
+@derive(std.Eq, std.Show, Copy)
+pub enum ReconcileResult {
+    /// Reconciliation completed; clear retry state for this key.
+    Done,
+    /// Request immediate re-enqueue.
+    Requeue,
+    /// Request re-enqueue after `delay_ms` milliseconds.
+    RequeueAfter { delay_ms: u64 },
+}
+
+/// Retry and exponential backoff configuration for `WorkQueue`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ControllerConfig {
+    pub max_retries: u64 = 5u64,
+    pub base_backoff_ms: u64 = 100u64,
+    pub max_backoff_ms: u64 = 30000u64,
+}
+
+/// Computes saturating exponential backoff in milliseconds, capped at `cfg.max_backoff_ms`.
+///
+/// `attempt == 0` or `attempt == 1` returns `min(base_backoff_ms, max_backoff_ms)`;
+/// each subsequent attempt doubles until capped.
+pub fn backoff_delay_ms(cfg: ControllerConfig, attempt: u64) -> u64 {
+    if cfg.base_backoff_ms == 0u64 || cfg.max_backoff_ms == 0u64 {
+        return 0u64
+    }
+    if cfg.base_backoff_ms >= cfg.max_backoff_ms {
+        return cfg.max_backoff_ms
+    }
+    let delay: u64 = cfg.base_backoff_ms
+    let shifts: u64 = if attempt > 0u64 { attempt - 1u64 } else { 0u64 }
+    let half_max: u64 = cfg.max_backoff_ms / 2u64
+    for _ in 0u64..shifts {
+        if delay >= half_max {
+            return cfg.max_backoff_ms
+        }
+        delay = delay * 2u64
+    }
+    if delay > cfg.max_backoff_ms { cfg.max_backoff_ms } else { delay }
+}
+
+/// Deduplicating FIFO workqueue with per-key retry tracking and bounded backoff.
+pub struct WorkQueue {
+    priv items: Vec<WorkKey>,
+    priv head: u64,
+    priv queued: Set<str>,
+    priv attempts: Map<str, u64>,
+    pub config: ControllerConfig,
+}
+
+/// Creates an empty `WorkQueue` configured with `config`.
+pub fn WorkQueue.new(config: ControllerConfig) -> WorkQueue {
+    WorkQueue {
+        items: [],
+        head: 0u64,
+        queued: Set.new<str>(),
+        attempts: Map.new<str, u64>(),
+        config,
+    }
+}
+
+/// Enqueues `key` if it is not already queued.
+/// Returns `true` when inserted, `false` when deduplicated.
+pub fn WorkQueue.enqueue(mut q: WorkQueue, key: WorkKey) -> bool {
+    let k: str = key.key_string()
+    if q.queued.contains(k) {
+        return false
+    }
+    q.queued.insert(k)
+    q.items.push(key.clone())
+    true
+}
+
+/// Dequeues the oldest queued `WorkKey` in FIFO order, or `.None` if empty.
+pub fn WorkQueue.dequeue(mut q: WorkQueue) -> Option<WorkKey> {
+    if q.head >= q.items.len() {
+        return .None
+    }
+    let key: WorkKey = q.items[q.head].clone()
+    q.head += 1u64
+    if q.head == q.items.len() {
+        q.items.clear()
+        q.head = 0u64
+    }
+    q.queued.remove(key.key_string())
+    .Some(key)
+}
+
+/// Number of keys currently waiting in the queue.
+pub fn WorkQueue.len(q: WorkQueue) -> u64 {
+    q.items.len() - q.head
+}
+
+/// Whether the queue has no waiting keys.
+pub fn WorkQueue.is_empty(q: WorkQueue) -> bool {
+    q.head >= q.items.len()
+}
+
+/// Records a reconcile failure for `key`.
+///
+/// Returns `.Some(delay_ms)` with the backoff delay while `attempts <= config.max_retries`.
+/// Once retries are exhausted, clears the retry count and returns `.None`.
+pub fn WorkQueue.record_failure(mut q: WorkQueue, key: WorkKey) -> Option<u64> {
+    let k: str = key.key_string()
+    let prev: u64 = q.attempts.lookup(k) ?? 0u64
+    let next: u64 = prev + 1u64
+    if next > q.config.max_retries {
+        q.attempts.remove(k)
+        return .None
+    }
+    q.attempts.insert(k, next)
+    .Some(backoff_delay_ms(q.config, next))
+}
+
+/// Records a successful reconcile for `key`, clearing its retry count.
+pub fn WorkQueue.record_success(mut q: WorkQueue, key: WorkKey) {
+    let _ = q.attempts.remove(key.key_string())
+}

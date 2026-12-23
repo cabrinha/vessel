@@ -173,10 +173,103 @@ priv fn find_named_entry(
     .None
 }
 
+/// Parsed context reference inside a kubeconfig document.
+priv struct KubeContextRef {
+    priv cluster_name: str,
+    priv user_name: str,
+    priv default_namespace: str,
+}
+
+/// Parsed cluster connection and CA fields inside a kubeconfig document.
+priv struct KubeClusterInfo {
+    priv server: str,
+    priv ca_cert_pem: str,
+    priv ca_path: str,
+}
+
 /// Parsed kubeconfig fields before optional filesystem resolution of `certificate-authority`.
 priv struct ParsedKubeYaml {
     priv config: KubeConfig,
     priv ca_path: str,
+}
+
+priv fn required_str_field(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    key: str,
+    missing_msg: str,
+    empty_msg: str,
+) -> str fails { KubeError } {
+    let val: str = match yaml_str_field(doc, map_id, key) {
+        .Some(s) => s.trim(),
+        .None => fail KubeError.Config { message: missing_msg.clone() },
+    }
+    if val.len() == 0u64 {
+        fail KubeError.Config { message: empty_msg.clone() }
+    }
+    val
+}
+
+priv fn optional_str_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> str {
+    match yaml_str_field(doc, map_id, key) {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+}
+
+priv fn parse_context_ref(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    current_context: str,
+) -> KubeContextRef fails { KubeError } {
+    let ctx_id: yaml.NodeId = match find_named_entry(doc, root, "contexts", current_context, "context") {
+        .Some(id) => id,
+        .None => fail KubeError.Config { message: "kubeconfig context '$current_context' not found" },
+    }
+    let cluster_name: str = match yaml_str_field(doc, ctx_id, "cluster") {
+        .Some(s) => s.trim(),
+        .None => fail KubeError.Config { message: "context '$current_context' missing cluster" },
+    }
+    let user_name: str = optional_str_field(doc, ctx_id, "user")
+    let ns_raw: str = optional_str_field(doc, ctx_id, "namespace")
+    let default_namespace: str = if ns_raw.len() > 0u64 { ns_raw } else { "default" }
+    KubeContextRef { cluster_name, user_name, default_namespace }
+}
+
+priv fn parse_cluster_info(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    cluster_name: str,
+) -> KubeClusterInfo fails { KubeError } {
+    let cluster_id: yaml.NodeId = match find_named_entry(doc, root, "clusters", cluster_name, "cluster") {
+        .Some(id) => id,
+        .None => fail KubeError.Config { message: "kubeconfig cluster '$cluster_name' not found" },
+    }
+    let server: str = required_str_field(
+        doc,
+        cluster_id,
+        "server",
+        "cluster '$cluster_name' missing server",
+        "cluster '$cluster_name' has empty server",
+    )?
+    let b64: str = optional_str_field(doc, cluster_id, "certificate-authority-data")
+    let ca_cert_pem: str = if b64.len() > 0u64 { decode_base64_pem(b64)? } else { "" }
+    let ca_path: str = if ca_cert_pem.len() == 0u64 {
+        optional_str_field(doc, cluster_id, "certificate-authority")
+    } else {
+        ""
+    }
+    KubeClusterInfo { server, ca_cert_pem, ca_path }
+}
+
+priv fn parse_user_token(doc: yaml.Doc, root: yaml.NodeId, user_name: str) -> str {
+    if user_name.len() == 0u64 {
+        return ""
+    }
+    let .Some(user_id) = find_named_entry(doc, root, "users", user_name, "user") else {
+        return ""
+    }
+    optional_str_field(doc, user_id, "token")
 }
 
 priv fn parse_kubeconfig_yaml(yaml_text: str) -> ParsedKubeYaml fails { KubeError } {
@@ -189,83 +282,25 @@ priv fn parse_kubeconfig_yaml(yaml_text: str) -> ParsedKubeYaml fails { KubeErro
         .Some(id) => id,
         .None => fail KubeError.Config { message: "empty kubeconfig YAML" },
     }
-    let current_context: str = match yaml_str_field(doc, root, "current-context") {
-        .Some(s) => s.trim(),
-        .None => fail KubeError.Config { message: "kubeconfig missing current-context" },
-    }
-    if current_context.len() == 0u64 {
-        fail KubeError.Config { message: "kubeconfig has empty current-context" }
-    }
-    let ctx_id: yaml.NodeId = match find_named_entry(doc, root, "contexts", current_context, "context") {
-        .Some(id) => id,
-        .None => fail KubeError.Config { message: "kubeconfig context '$current_context' not found" },
-    }
-    let cluster_name: str = match yaml_str_field(doc, ctx_id, "cluster") {
-        .Some(s) => s.trim(),
-        .None => fail KubeError.Config { message: "context '$current_context' missing cluster" },
-    }
-    let user_name: str = match yaml_str_field(doc, ctx_id, "user") {
-        .Some(s) => s.trim(),
-        .None => "",
-    }
-    let ns_raw: str = match yaml_str_field(doc, ctx_id, "namespace") {
-        .Some(s) => s.trim(),
-        .None => "",
-    }
-    let default_namespace: str = if ns_raw.len() > 0u64 { ns_raw } else { "default" }
-
-    let cluster_id: yaml.NodeId = match find_named_entry(doc, root, "clusters", cluster_name, "cluster") {
-        .Some(id) => id,
-        .None => fail KubeError.Config { message: "kubeconfig cluster '$cluster_name' not found" },
-    }
-    let server: str = match yaml_str_field(doc, cluster_id, "server") {
-        .Some(s) => s.trim(),
-        .None => fail KubeError.Config { message: "cluster '$cluster_name' missing server" },
-    }
-    if server.len() == 0u64 {
-        fail KubeError.Config { message: "cluster '$cluster_name' has empty server" }
-    }
-
-    let ca_cert_pem: str = match yaml_str_field(doc, cluster_id, "certificate-authority-data") {
-        .Some(b64) => {
-            if b64.trim().len() > 0u64 {
-                decode_base64_pem(b64)?
-            } else {
-                ""
-            }
-        },
-        .None => "",
-    }
-    let ca_path: str = if ca_cert_pem.len() == 0u64 {
-        match yaml_str_field(doc, cluster_id, "certificate-authority") {
-            .Some(p) => p.trim(),
-            .None => "",
-        }
-    } else {
-        ""
-    }
-
-    let bearer_token: str = if user_name.len() > 0u64 {
-        match find_named_entry(doc, root, "users", user_name, "user") {
-            .Some(user_id) => match yaml_str_field(doc, user_id, "token") {
-                .Some(t) => t.trim(),
-                .None => "",
-            },
-            .None => "",
-        }
-    } else {
-        ""
-    }
-
+    let current_context: str = required_str_field(
+        doc,
+        root,
+        "current-context",
+        "kubeconfig missing current-context",
+        "kubeconfig has empty current-context",
+    )?
+    let ctx_ref: KubeContextRef = parse_context_ref(doc, root, current_context)?
+    let cluster: KubeClusterInfo = parse_cluster_info(doc, root, ctx_ref.cluster_name)?
+    let bearer_token: str = parse_user_token(doc, root, ctx_ref.user_name)
     ParsedKubeYaml {
         config: KubeConfig {
-            server,
+            server: cluster.server,
             bearer_token,
-            ca_cert_pem,
-            default_namespace,
+            ca_cert_pem: cluster.ca_cert_pem,
+            default_namespace: ctx_ref.default_namespace,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         },
-        ca_path,
+        ca_path: cluster.ca_path,
     }
 }
 

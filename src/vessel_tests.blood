@@ -699,3 +699,71 @@ test "Lease leader election handles acquire (404), renew, conflict, and expired 
         }
     }
 }
+
+test "ApiResource.crd builds namespaced and cluster-scoped grouped endpoints" {
+    let widget: ApiResource = ApiResource.crd("example.io", "v1alpha1", "widgets", true)
+    assert widget == ApiResource.grouped("example.io", "v1alpha1", "widgets", true)
+    assert widget.url("https://k8s.local:6443", "prod", "w-1") == "https://k8s.local:6443/apis/example.io/v1alpha1/namespaces/prod/widgets/w-1"
+    assert widget.status_url("https://k8s.local:6443", "prod", "w-1") == "https://k8s.local:6443/apis/example.io/v1alpha1/namespaces/prod/widgets/w-1/status"
+
+    let global_cfg: ApiResource = ApiResource.crd("example.io", "v1", "globalconfigs", false)
+    assert global_cfg.url("https://k8s.local:6443", "ignored", "default") == "https://k8s.local:6443/apis/example.io/v1/globalconfigs/default"
+}
+
+test "WorkQueue deduplicates FIFO keys and handles backoff retries and reset" {
+    let cfg: ControllerConfig = ControllerConfig {
+        max_retries: 4u64,
+        base_backoff_ms: 100u64,
+        max_backoff_ms: 350u64,
+    }
+    let q: WorkQueue = WorkQueue.new(cfg)
+    assert q.is_empty()
+    assert q.len() == 0u64
+
+    let meta_a: ObjectMeta = ObjectMeta { r#namespace: "default", name: "pod-a" }
+    let k_a: WorkKey = WorkKey.from_meta(meta_a)
+    let k_b: WorkKey = WorkKey.new("", "node-1")
+    let k_c: WorkKey = WorkKey.new("ops", "deploy-x")
+
+    assert k_a.key_string() == "default/pod-a"
+    assert k_b.key_string() == "node-1"
+
+    assert q.enqueue(k_a)
+    assert !q.enqueue(k_a)
+    assert q.enqueue(k_b)
+    assert q.enqueue(k_c)
+    assert q.len() == 3u64
+    assert !q.is_empty()
+
+    assert q.dequeue() == .Some(k_a.clone())
+    assert q.dequeue() == .Some(k_b.clone())
+    assert q.len() == 1u64
+    // After dequeuing k_a, it can be enqueued again.
+    assert q.enqueue(k_a)
+    assert q.dequeue() == .Some(k_c)
+    assert q.dequeue() == .Some(k_a.clone())
+    assert q.dequeue() == .None
+    assert q.is_empty()
+
+    // Exponential backoff with cap and retry exhaustion.
+    assert q.record_failure(k_a) == .Some(100u64)
+    assert q.record_failure(k_a) == .Some(200u64)
+    assert q.record_failure(k_a) == .Some(350u64)
+    assert q.record_failure(k_a) == .Some(350u64)
+    assert q.record_failure(k_a) == .None
+
+    // After exhaustion or record_success, attempts reset.
+    assert q.record_failure(k_b) == .Some(100u64)
+    assert q.record_failure(k_b) == .Some(200u64)
+    q.record_success(k_b)
+    assert q.record_failure(k_b) == .Some(100u64)
+
+    // Saturating backoff on huge attempt counts and zero base.
+    assert backoff_delay_ms(cfg, 1000u64) == 350u64
+    assert backoff_delay_ms(ControllerConfig { max_retries: 5u64, base_backoff_ms: 0u64, max_backoff_ms: 1000u64 }, 3u64) == 0u64
+    let r1: ReconcileResult = .Done
+    let r2: ReconcileResult = .Requeue
+    let r3: ReconcileResult = .RequeueAfter { delay_ms: 250u64 }
+    assert r1 != r2
+    assert r3 == .RequeueAfter { delay_ms: 250u64 }
+}

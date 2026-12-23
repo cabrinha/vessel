@@ -294,6 +294,11 @@ pub fn ApiResource.grouped(group: str, version: str, plural: str, namespaced: bo
     ApiResource { group: group.clone(), version: version.clone(), plural: plural.clone(), namespaced }
 }
 
+/// Constructs a Custom Resource Definition (CRD) `ApiResource` in `group`/`version`.
+pub fn ApiResource.crd(group: str, version: str, plural: str, namespaced: bool) -> ApiResource {
+    ApiResource.grouped(group, version, plural, namespaced)
+}
+
 /// API group/version prefix path (`/api/<version>` or `/apis/<group>/<version>`).
 pub fn ApiResource.base_path(res: ApiResource) -> str {
     if res.group.len() == 0u64 {

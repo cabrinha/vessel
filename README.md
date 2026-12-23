@@ -21,7 +21,7 @@
 No `--name` flag needed — `vessel` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/vessel@v0.1.1
+blood pkg add github:cabrinha/vessel@v0.2.0
 ```
 
 ## Quick start
@@ -30,15 +30,18 @@ blood pkg add github:cabrinha/vessel@v0.1.1
 let cfg: vessel.KubeConfig = vessel.KubeConfig.from_env()?
 let client: vessel.KubeClient = vessel.KubeClient.new(move cfg)
 
-let pods_res: vessel.ApiResource = vessel.ApiResource.core("v1", "pods", true)
-let raw_pods: str = client.list_raw(pods_res, "default", vessel.ListOptions.default())?
+let pods: vessel.ResourceList<vessel.Pod> = client.pods("default").list()?
 ```
 
-## What's included (Phase 1)
+## What's included
 
-- **Core Kubernetes types** ([`src/types.blood`](src/types.blood)): `KubeError` (`Config`, `Http`, `ApiStatus`, `Json`, `Io`, `Gone`), `TypeMeta`, `ObjectMeta` (`r#namespace`), `OwnerReference`, `ListMeta`, `Status`, `ListOptions`, `PatchType` (`StrategicMerge`, `Merge`, `JsonPatch`, `ServerSideApply`), `ApiResource` (core `/api/v1` + grouped `/apis/<g>/<v>`), `WatchEventKind`, and `WatchEvent` (`.decode_object<T>()`).
+- **Core Kubernetes types** ([`src/types.blood`](src/types.blood)): `KubeError` (`Config`, `Http`, `ApiStatus`, `Json`, `Io`, `Gone`), `TypeMeta`, `ObjectMeta` (`r#namespace`), `OwnerReference`, `ListMeta`, `Status`, `ListOptions`, `PatchType` (`StrategicMerge`, `Merge`, `JsonPatch`, `ServerSideApply`), `ApiResource` (core `/api/v1`, grouped `/apis/<g>/<v>`, and `ApiResource.crd`), `WatchEventKind`, and `WatchEvent` (`.decode_object<T>()`).
 - **Config loading** ([`src/config.blood`](src/config.blood)): `KubeConfig.in_cluster()` (reads `KUBERNETES_SERVICE_HOST`/`PORT` and ServiceAccount files via `std.sys.Env` + `std.sys.Fs`), `KubeConfig.from_yaml()` (via `pkg/yaml` + base64 CA decode), and `KubeConfig.from_env()`.
 - **REST client & watch decoder** ([`src/client.blood`](src/client.blood)): `KubeClient` (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`, `delete_raw`, `get_status_raw`, `patch_status_raw`), `410` → `KubeError.Gone`, JSON `Status` error decoding, and `parse_watch_events(ndjson)`.
+- **Typed resource clients** ([`src/resources.blood`](src/resources.blood)): `KubeObject`, `ResourceList<T>`, `ResourceClient<T>`, and built-in models for `Namespace`, `ConfigMap`, `Secret`, `Pod`, `Deployment`, `Lease`, and `Event` (`client.pods("default").list()?`, etc.).
+- **Watch loop helper** ([`src/watch.blood`](src/watch.blood)): `WatchState`, `WatchStepOutcome`, `apply_watch_events`, and `list_watch_step` with bookmark tracking and automatic `410 Gone` relist recovery.
+- **Leader election** ([`src/lease.blood`](src/lease.blood)): `LeaseConfig`, `LeaseOutcome`, and `try_acquire_or_renew_at` over `coordination.k8s.io/v1` `Lease` objects.
+- **Controller primitives** ([`src/controller.blood`](src/controller.blood)): `WorkKey`, `ReconcileResult`, `ControllerConfig`, `backoff_delay_ms`, and deduplicating FIFO `WorkQueue` with retry tracking.
 - **Zero-cluster tests** ([`src/vessel_tests.blood`](src/vessel_tests.blood)): runs entirely over `http.Client.Stub`, `std.sys.MemFs`, and fake `std.sys.Env`.
 
 ## Known Blood `0.0.21` limitation
