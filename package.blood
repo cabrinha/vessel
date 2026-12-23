@@ -1,7 +1,7 @@
-/// `kube`: pure-Blood Kubernetes client library (REST API, kubeconfig, watch event decoder)
-/// built on Blood's `http` and `yaml` packages.
+/// `vessel`: a native Kubernetes client SDK for Blood.
+/// Blood flows through vessels, and vessels carry containers.
 Package {
-    name: "kube"
+    name: "vessel"
     version: "0.1.0"
     toolchain: "0.0.19"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]

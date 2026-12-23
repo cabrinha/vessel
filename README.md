@@ -1,32 +1,57 @@
-# kube
+# vessel
 
-Pure-Blood Kubernetes client library (`namespace kube`, Blood `0.0.19`) built on Blood's `http` and `yaml` packages.
+[![CI](https://github.com/cabrinha/vessel/actions/workflows/ci.yml/badge.svg)](https://github.com/cabrinha/vessel/actions/workflows/ci.yml)
+![Blood 0.0.19](https://img.shields.io/badge/blood-0.0.19-crimson)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-## Status
+**A native Kubernetes client for [Blood](https://blood-lang.org).**
 
-Phase 1 + Watch Event Decoder implemented:
+*Blood flows through vessels, and vessels carry containers.*
 
-- **Core types (`src/types.blood`)**: `KubeError`, `TypeMeta`, `ObjectMeta`, `OwnerReference`, `ListMeta`, `Status`, `ListOptions`, `PatchType`, `ApiResource`, `WatchEventKind`, `WatchEvent`.
-- **Configuration (`src/config.blood`)**:
-  - `KubeConfig.in_cluster()` via `std.sys.Env` + `std.sys.Fs` (fully testable with `std.sys.MemFs`).
-  - `KubeConfig.from_yaml()` / `KubeConfig.from_yaml_with_fs()` parsing standard kubeconfig YAML (`current-context`, `contexts`, `clusters`, `users`, base64-decoded `certificate-authority-data`, `certificate-authority`, `token`, `namespace`).
-  - `KubeConfig.from_env()` preferring `KUBECONFIG` and falling back to `in_cluster()`.
-- **REST client & watch decoder (`src/client.blood`)**:
-  - `KubeClient` CRUD (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`, `delete_raw`) and `/status` subresource helpers (`get_status_raw`, `patch_status_raw`).
-  - `410 Gone` mapped to `KubeError.Gone`; non-2xx `Status` JSON parsed into `KubeError.ApiStatus`.
-  - `parse_watch_events(ndjson)` NDJSON decoder yielding `Vec<WatchEvent>` with verbatim `raw_object` JSON.
+`vessel` is a lean, zero-cluster-testable Kubernetes API client built on Blood's first-party `http` and `yaml` packages, designed to pair naturally with [`vitals`](https://github.com/cabrinha/vitals) (OpenTelemetry).
 
-### Roadmap
+## Ecosystem
 
-- **Phase 2**: Streaming watch loop (`http.Client.open` / `read_body`) with `resourceVersion` bookmark tracking, backoff, and `410 Gone` relist recovery feeding an informer cache.
-- **Phase 3**: `Reconciler` controller runtime with workqueue deduplication, requeue semantics, finalizers, and `vitals` (OTel) observability integration.
+| Package | Purpose |
+| --- | --- |
+| [`vitals`](https://github.com/cabrinha/vitals) | OpenTelemetry (Traces, Metrics, Logs) |
+| **`vessel`** | **Kubernetes client SDK** |
+| `artery` | Kubernetes controller / operator runtime *(planned)* |
+| `pulse` | Health checks and readiness *(planned)* |
+| `plasma` | Distributed caching *(planned)* |
+| `marrow` | Code generation and API schemas *(planned)* |
+| `bloodkube` | Standalone `kubectl` alternative written in Blood *(planned)* |
 
-## Blood `0.0.19` Constraints
+## Install
 
-- `http.Client.Live` / `http.ClientFetch` currently load TLS trust anchors only from `std.sys.TlsRoots` (`tls.TrustStore.system()`). `KubeConfig.ca_cert_pem` is parsed and preserved, but custom CA PEM bundles and mTLS client certificates are not yet exposed by `http.ClientFetchConfig`.
-- `namespace` is a keyword in Blood, so `ObjectMeta`'s field is declared as `r#namespace`.
+No `--name` flag needed — `vessel` is a valid Blood package identifier:
 
-## Verification
+```sh
+blood pkg add github:cabrinha/vessel@v0.1.0
+```
+
+## Quick start
+
+```blood
+let cfg: vessel.KubeConfig = vessel.KubeConfig.from_env()?
+let client: vessel.KubeClient = vessel.KubeClient.new(move cfg)
+
+let pods_res: vessel.ApiResource = vessel.ApiResource.core("v1", "pods", true)
+let raw_pods: str = client.list_raw(pods_res, "default", vessel.ListOptions.default())?
+```
+
+## What's included (Phase 1)
+
+- **Core Kubernetes types** ([`src/types.blood`](src/types.blood)): `KubeError` (`Config`, `Http`, `ApiStatus`, `Json`, `Io`, `Gone`), `TypeMeta`, `ObjectMeta` (`r#namespace`), `OwnerReference`, `ListMeta`, `Status`, `ListOptions`, `PatchType` (`StrategicMerge`, `Merge`, `JsonPatch`, `ServerSideApply`), `ApiResource` (core `/api/v1` + grouped `/apis/<g>/<v>`), `WatchEventKind`, and `WatchEvent` (`.decode_object<T>()`).
+- **Config loading** ([`src/config.blood`](src/config.blood)): `KubeConfig.in_cluster()` (reads `KUBERNETES_SERVICE_HOST`/`PORT` and ServiceAccount files via `std.sys.Env` + `std.sys.Fs`), `KubeConfig.from_yaml()` (via `pkg/yaml` + base64 CA decode), and `KubeConfig.from_env()`.
+- **REST client & watch decoder** ([`src/client.blood`](src/client.blood)): `KubeClient` (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`, `delete_raw`, `get_status_raw`, `patch_status_raw`), `410` → `KubeError.Gone`, JSON `Status` error decoding, and `parse_watch_events(ndjson)`.
+- **Zero-cluster tests** ([`src/vessel_tests.blood`](src/vessel_tests.blood)): runs entirely over `http.Client.Stub`, `std.sys.MemFs`, and fake `std.sys.Env`.
+
+## Known Blood `0.0.19` limitation
+
+`http.Client.Live` / `ClientFetchConfig` does not yet support per-client custom CA bundles or client-certificate mTLS (tracked in [anomalyco/blood#2936](https://github.com/anomalyco/blood/issues/2936)). In-cluster bearer-token auth works via a custom `std.sys.TlsRoots` layer returning `ca.crt`, and local dev works via `kubectl proxy` or a token-based kubeconfig context.
+
+## Development
 
 ```sh
 blood pkg fetch
@@ -38,4 +63,4 @@ blood test --release
 
 ## License
 
-MIT License — Copyright (c) 2026 Scott Cabrinha.
+[MIT](LICENSE)

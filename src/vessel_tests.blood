@@ -1,6 +1,6 @@
 /// Zero-cluster unit tests for `kube` using `http.Client.Stub`, `std.sys.MemFs`,
 /// and an in-memory `std.sys.Env` layer.
-namespace kube
+namespace vessel
 
 priv fn test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
     (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)

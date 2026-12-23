@@ -1,4 +1,4 @@
-/// Kubernetes client configuration loaders (`namespace kube`).
+/// Kubernetes client configuration loaders (`namespace vessel`).
 ///
 /// Supports:
 /// - In-cluster service account config (`KubeConfig.in_cluster`) via `std.sys.Env` + `std.sys.Fs`
@@ -10,7 +10,7 @@
 /// completeness and future transport support, but `http.Client.Live` / `http.ClientFetch` currently
 /// load TLS trust anchors only from `std.sys.TlsRoots` (`tls.TrustStore.system()`). Custom CA PEM
 /// bundles and client-certificate mTLS are not yet exposed on `http.ClientFetchConfig`.
-namespace kube
+namespace vessel
 
 /// Standard Kubernetes in-cluster bearer token path.
 pub const IN_CLUSTER_TOKEN_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"

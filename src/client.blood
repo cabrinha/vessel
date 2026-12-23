@@ -1,4 +1,4 @@
-/// Kubernetes REST client and NDJSON watch event decoder (`namespace kube`).
+/// Kubernetes REST client and NDJSON watch event decoder (`namespace vessel`).
 ///
 /// Phase 1 (implemented here):
 /// - Raw CRUD operations (`get_raw`, `list_raw`, `create_raw`, `replace_raw`, `patch_raw`,
@@ -13,7 +13,7 @@
 ///   feeding an in-memory informer cache.
 /// - Phase 3: `Reconciler` controller runtime with workqueue deduplication, requeue semantics,
 ///   finalizer helpers, and `vitals` (OTel) metrics/traces/logs integration.
-namespace kube
+namespace vessel
 
 /// Kubernetes REST API client wrapping `KubeConfig`.
 /// All network calls route through Blood's `http.Client` service so tests can use

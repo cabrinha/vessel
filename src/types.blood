@@ -1,6 +1,6 @@
 /// Core Kubernetes API types, error taxonomy, URL builders, patch semantics,
-/// and watch event types (`namespace kube`).
-namespace kube
+/// and watch event types (`namespace vessel`).
+namespace vessel
 
 /// Errors returned by `kube` configuration loading, REST calls, and watch decoding.
 @derive(std.Eq, std.Show)
