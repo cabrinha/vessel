@@ -1,0 +1,531 @@
+/// Typed Kubernetes resource models, JSON decoding helpers, and scoped resource
+/// clients (`namespace vessel`).
+///
+/// Decoders are intentionally resilient to extra unknown fields on wire payloads
+/// so newer API server fields do not break client parsing.
+namespace vessel
+
+/// Parses `raw` as a JSON object `std.json.Value`, failing with `KubeError.Json`
+/// when parsing fails or the top-level value is not an object.
+priv fn parse_json_object(raw: str, label: str) -> std.json.Value fails { KubeError } {
+    let v: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        err => fail KubeError.Json { message: "invalid JSON for $label: ${std.text.show(err)}" },
+    }
+    if !v.is_object() {
+        fail KubeError.Json { message: "expected JSON object for $label" }
+    }
+    v
+}
+
+priv fn json_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn json_opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn json_opt_i64_field(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+priv fn json_i64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    json_opt_i64_field(obj, key) ?? fallback
+}
+
+priv fn json_opt_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn json_str_map_field(obj: std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let .Some(sub) = obj.get_view(key) else {
+        return out
+    }
+    match sub {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let val_str: str = match values[i].as_str() {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                out.insert(keys[i].clone(), val_str)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn json_str_vec_field(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(sub) = obj.get_view(key) else {
+        return out
+    }
+    let n: u64 = sub.len()
+    for i in 0u64..n {
+        if sub.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_owner_references(obj: std.json.Value) -> Vec<OwnerReference> {
+    let out: Vec<OwnerReference> = []
+    let .Some(arr) = obj.get_view("ownerReferences") else {
+        return out
+    }
+    let n: u64 = arr.len()
+    for i in 0u64..n {
+        let .Some(item) = arr.at_view(i) else {
+            continue
+        }
+        if !item.is_object() {
+            continue
+        }
+        out.push(OwnerReference {
+            api_version: json_str_or(item, "apiVersion", ""),
+            kind: json_str_or(item, "kind", ""),
+            name: json_str_or(item, "name", ""),
+            uid: json_str_or(item, "uid", ""),
+            controller: json_opt_bool_field(item, "controller"),
+            block_owner_deletion: json_opt_bool_field(item, "blockOwnerDeletion"),
+        })
+    }
+    out
+}
+
+/// Decodes `ObjectMeta` from a JSON object representing metadata itself.
+pub fn ObjectMeta.from_value(v: std.json.Value) -> ObjectMeta {
+    if !v.is_object() {
+        return ObjectMeta.new()
+    }
+    ObjectMeta {
+        name: json_str_or(v, "name", ""),
+        r#namespace: json_str_or(v, "namespace", ""),
+        uid: json_str_or(v, "uid", ""),
+        resource_version: json_str_or(v, "resourceVersion", ""),
+        generation: json_opt_i64_field(v, "generation"),
+        creation_timestamp: json_str_or(v, "creationTimestamp", ""),
+        deletion_timestamp: json_str_or(v, "deletionTimestamp", ""),
+        labels: json_str_map_field(v, "labels"),
+        annotations: json_str_map_field(v, "annotations"),
+        finalizers: json_str_vec_field(v, "finalizers"),
+        owner_references: decode_owner_references(v),
+    }
+}
+
+/// Extracts and decodes the `"metadata"` field from a Kubernetes resource JSON object.
+priv fn decode_metadata_field(obj: std.json.Value) -> ObjectMeta {
+    match obj.get_view("metadata") {
+        .Some(meta) => ObjectMeta.from_value(meta),
+        .None => ObjectMeta.new(),
+    }
+}
+
+/// Decodes `ListMeta` from a JSON object representing list metadata.
+pub fn ListMeta.from_value(v: std.json.Value) -> ListMeta {
+    if !v.is_object() {
+        return ListMeta {}
+    }
+    ListMeta {
+        resource_version: json_str_or(v, "resourceVersion", ""),
+        continue_token: json_str_or(v, "continue", ""),
+        remaining_item_count: json_opt_i64_field(v, "remainingItemCount"),
+    }
+}
+
+/// Extracts `metadata.resourceVersion` from a raw JSON object string when non-empty.
+priv fn extract_resource_version_raw(raw: str) -> Option<str> {
+    let v: std.json.Value = match (try std.json.Value.parse(raw)) {
+        .Ok(val) => val,
+        .Err(_) => return .None,
+    }
+    let .Some(meta) = v.get_view("metadata") else {
+        return .None
+    }
+    let .Some(rv) = json_opt_str_field(meta, "resourceVersion") else {
+        return .None
+    }
+    if rv.len() > 0u64 { .Some(rv) } else { .None }
+}
+
+/// Trait implemented by typed Kubernetes resource models supported by `ResourceClient<T>`.
+pub trait KubeObject {
+    /// API group/version/plural/scope descriptor for this resource kind.
+    fn api_resource() -> ApiResource;
+    /// Decodes a single resource object from a parsed `std.json.Value`.
+    fn from_value(v: std.json.Value) -> Self fails { KubeError };
+}
+
+/// Typed collection list response (`<Kind>List`).
+@derive(std.Eq)
+pub struct ResourceList<T> {
+    pub metadata: ListMeta = ListMeta {},
+    pub items: Vec<T> = [],
+}
+
+/// Decodes a Kubernetes list JSON payload into `ResourceList<T>`.
+pub fn decode_resource_list<T: KubeObject>(raw: str, label: str) -> ResourceList<T> fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, label)?
+    let metadata: ListMeta = match v.get_view("metadata") {
+        .Some(mv) => ListMeta.from_value(mv),
+        .None => ListMeta {},
+    }
+    let items: Vec<T> = []
+    if v.get_view("items") is .Some(arr) {
+        let n: u64 = arr.len()
+        for i in 0u64..n {
+            if arr.at_view(i) is .Some(elem) {
+                items.push(T.from_value(elem)?)
+            }
+        }
+    }
+    ResourceList { metadata, items }
+}
+
+/// Core `v1` `Namespace` resource.
+@derive(std.Eq)
+pub struct Namespace {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+}
+
+pub fn Namespace.from_json(raw: str) -> Namespace fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Namespace")?
+    Namespace.from_value(v)?
+}
+
+impl KubeObject for Namespace {
+    fn api_resource() -> ApiResource { ApiResource.core("v1", "namespaces", false) }
+    fn from_value(v: std.json.Value) -> Namespace fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Namespace" }
+        }
+        Namespace { metadata: decode_metadata_field(v) }
+    }
+}
+
+/// Core `v1` `ConfigMap` resource.
+@derive(std.Eq)
+pub struct ConfigMap {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub data: Map<str, str> = Map.new<str, str>(),
+    pub data_raw: str = "",
+}
+
+pub fn ConfigMap.from_json(raw: str) -> ConfigMap fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "ConfigMap")?
+    ConfigMap.from_value(v)?
+}
+
+impl KubeObject for ConfigMap {
+    fn api_resource() -> ApiResource { ApiResource.core("v1", "configmaps", true) }
+    fn from_value(v: std.json.Value) -> ConfigMap fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for ConfigMap" }
+        }
+        let data_raw: str = match v.get_view("data") {
+            .Some(dv) => dv.encode(),
+            .None => "",
+        }
+        ConfigMap {
+            metadata: decode_metadata_field(v),
+            data: json_str_map_field(v, "data"),
+            data_raw,
+        }
+    }
+}
+
+/// Core `v1` `Secret` resource (omits secret payload bytes by default for safety).
+@derive(std.Eq)
+pub struct Secret {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub secret_type: str = "",
+}
+
+pub fn Secret.from_json(raw: str) -> Secret fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Secret")?
+    Secret.from_value(v)?
+}
+
+impl KubeObject for Secret {
+    fn api_resource() -> ApiResource { ApiResource.core("v1", "secrets", true) }
+    fn from_value(v: std.json.Value) -> Secret fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Secret" }
+        }
+        Secret {
+            metadata: decode_metadata_field(v),
+            secret_type: json_str_or(v, "type", ""),
+        }
+    }
+}
+
+/// Core `v1` `Pod` resource (minimal summary fields).
+@derive(std.Eq)
+pub struct Pod {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub phase: str = "",
+    pub node_name: Option<str> = .None,
+}
+
+pub fn Pod.from_json(raw: str) -> Pod fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Pod")?
+    Pod.from_value(v)?
+}
+
+impl KubeObject for Pod {
+    fn api_resource() -> ApiResource { ApiResource.core("v1", "pods", true) }
+    fn from_value(v: std.json.Value) -> Pod fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Pod" }
+        }
+        let phase: str = match v.get_view("status") {
+            .Some(st) => json_str_or(st, "phase", ""),
+            .None => "",
+        }
+        let node_name: Option<str> = match v.get_view("spec") {
+            .Some(sp) => json_opt_str_field(sp, "nodeName"),
+            .None => .None,
+        }
+        Pod {
+            metadata: decode_metadata_field(v),
+            phase,
+            node_name,
+        }
+    }
+}
+
+/// `apps/v1` `Deployment` resource.
+@derive(std.Eq)
+pub struct Deployment {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub replicas: i64 = 0i64,
+    pub ready_replicas: i64 = 0i64,
+}
+
+pub fn Deployment.from_json(raw: str) -> Deployment fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Deployment")?
+    Deployment.from_value(v)?
+}
+
+impl KubeObject for Deployment {
+    fn api_resource() -> ApiResource { ApiResource.grouped("apps", "v1", "deployments", true) }
+    fn from_value(v: std.json.Value) -> Deployment fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Deployment" }
+        }
+        let replicas: i64 = match v.get_view("spec") {
+            .Some(sp) => json_i64_or(sp, "replicas", 0i64),
+            .None => 0i64,
+        }
+        let ready_replicas: i64 = match v.get_view("status") {
+            .Some(st) => json_i64_or(st, "readyReplicas", 0i64),
+            .None => 0i64,
+        }
+        Deployment {
+            metadata: decode_metadata_field(v),
+            replicas,
+            ready_replicas,
+        }
+    }
+}
+
+/// `coordination.k8s.io/v1` `Lease` resource for leader election and heartbeats.
+@derive(std.Eq)
+pub struct Lease {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub holder_identity: Option<str> = .None,
+    pub lease_duration_seconds: Option<i64> = .None,
+    pub acquire_time: Option<str> = .None,
+    pub renew_time: Option<str> = .None,
+    pub lease_transitions: Option<i64> = .None,
+}
+
+pub fn Lease.from_json(raw: str) -> Lease fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Lease")?
+    Lease.from_value(v)?
+}
+
+impl KubeObject for Lease {
+    fn api_resource() -> ApiResource { ApiResource.grouped("coordination.k8s.io", "v1", "leases", true) }
+    fn from_value(v: std.json.Value) -> Lease fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Lease" }
+        }
+        let spec_opt: Option<view std.json.Value> = v.get_view("spec")
+        let holder_identity: Option<str> = match spec_opt {
+            .Some(sp) => json_opt_str_field(sp, "holderIdentity"),
+            .None => .None,
+        }
+        let lease_duration_seconds: Option<i64> = match spec_opt {
+            .Some(sp) => json_opt_i64_field(sp, "leaseDurationSeconds"),
+            .None => .None,
+        }
+        let acquire_time: Option<str> = match spec_opt {
+            .Some(sp) => json_opt_str_field(sp, "acquireTime"),
+            .None => .None,
+        }
+        let renew_time: Option<str> = match spec_opt {
+            .Some(sp) => json_opt_str_field(sp, "renewTime"),
+            .None => .None,
+        }
+        let lease_transitions: Option<i64> = match spec_opt {
+            .Some(sp) => json_opt_i64_field(sp, "leaseTransitions"),
+            .None => .None,
+        }
+        Lease {
+            metadata: decode_metadata_field(v),
+            holder_identity,
+            lease_duration_seconds,
+            acquire_time,
+            renew_time,
+            lease_transitions,
+        }
+    }
+}
+
+/// Core `v1` `Event` resource.
+@derive(std.Eq)
+pub struct Event {
+    pub metadata: ObjectMeta = ObjectMeta.new(),
+    pub reason: str = "",
+    pub message: str = "",
+    pub event_type: str = "",
+}
+
+pub fn Event.from_json(raw: str) -> Event fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw, "Event")?
+    Event.from_value(v)?
+}
+
+impl KubeObject for Event {
+    fn api_resource() -> ApiResource { ApiResource.core("v1", "events", true) }
+    fn from_value(v: std.json.Value) -> Event fails { KubeError } {
+        if !v.is_object() {
+            fail KubeError.Json { message: "expected JSON object for Event" }
+        }
+        Event {
+            metadata: decode_metadata_field(v),
+            reason: json_str_or(v, "reason", ""),
+            message: json_str_or(v, "message", ""),
+            event_type: json_str_or(v, "type", ""),
+        }
+    }
+}
+
+/// Typed, namespace-scoped (or cluster-scoped) handle for a Kubernetes resource `T`.
+pub struct ResourceClient<T> {
+    pub client: KubeClient,
+    pub resource: ApiResource,
+    pub ns: str,
+}
+
+/// Lists typed resources matching `ListOptions.default()`.
+pub fn ResourceClient.list<T: KubeObject>(rc: ResourceClient<T>) -> ResourceList<T> needs { http.Client } fails { KubeError } {
+    rc.list_with(ListOptions.default())?
+}
+
+/// Lists typed resources matching `opts`.
+pub fn ResourceClient.list_with<T: KubeObject>(rc: ResourceClient<T>, opts: ListOptions) -> ResourceList<T> needs { http.Client } fails { KubeError } {
+    let raw: str = rc.client.list_raw(rc.resource, rc.ns, opts)?
+    decode_resource_list<T>(raw, "${rc.resource.plural} list")?
+}
+
+/// Lists resources as raw JSON using `ListOptions.default()`.
+pub fn ResourceClient.list_raw<T: KubeObject>(rc: ResourceClient<T>) -> str needs { http.Client } fails { KubeError } {
+    rc.client.list_raw(rc.resource, rc.ns, ListOptions.default())?
+}
+
+/// Fetches a single typed resource by `name`.
+pub fn ResourceClient.get<T: KubeObject>(rc: ResourceClient<T>, name: str) -> T needs { http.Client } fails { KubeError } {
+    let raw: str = rc.client.get_raw(rc.resource, rc.ns, name)?
+    let v: std.json.Value = parse_json_object(raw, rc.resource.plural)?
+    T.from_value(v)?
+}
+
+/// Fetches a single resource as raw JSON by `name`.
+pub fn ResourceClient.get_raw<T: KubeObject>(rc: ResourceClient<T>, name: str) -> str needs { http.Client } fails { KubeError } {
+    rc.client.get_raw(rc.resource, rc.ns, name)?
+}
+
+/// Creates a resource from `body_json` and decodes the created object as `T`.
+pub fn ResourceClient.create_raw<T: KubeObject>(rc: ResourceClient<T>, body_json: str) -> T needs { http.Client } fails { KubeError } {
+    let raw: str = rc.client.create_raw(rc.resource, rc.ns, body_json)?
+    let v: std.json.Value = parse_json_object(raw, rc.resource.plural)?
+    T.from_value(v)?
+}
+
+/// Replaces a resource by `name` with `body_json` and decodes the updated object as `T`.
+pub fn ResourceClient.replace_raw<T: KubeObject>(rc: ResourceClient<T>, name: str, body_json: str) -> T needs { http.Client } fails { KubeError } {
+    let raw: str = rc.client.replace_raw(rc.resource, rc.ns, name, body_json)?
+    let v: std.json.Value = parse_json_object(raw, rc.resource.plural)?
+    T.from_value(v)?
+}
+
+/// Deletes a resource by `name`, returning the raw API server response body.
+pub fn ResourceClient.delete<T: KubeObject>(rc: ResourceClient<T>, name: str) -> str needs { http.Client } fails { KubeError } {
+    rc.client.delete_raw(rc.resource, rc.ns, name)?
+}
+
+/// Issues a single watch request starting at `resource_version` and decodes the NDJSON events.
+pub fn ResourceClient.watch_once<T: KubeObject>(rc: ResourceClient<T>, resource_version: str) -> Vec<WatchEvent> needs { http.Client } fails { KubeError } {
+    let opts: ListOptions = ListOptions {
+        resource_version: resource_version.clone(),
+        watch: true,
+    }
+    let body: str = rc.client.list_raw(rc.resource, rc.ns, opts)?
+    parse_watch_events(body)?
+}
+
+/// Returns a scoped `ResourceClient<Pod>` for namespace `ns`.
+pub fn KubeClient.pods(client: KubeClient, ns: str) -> ResourceClient<Pod> {
+    ResourceClient { client: client.clone(), resource: Pod.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a scoped `ResourceClient<ConfigMap>` for namespace `ns`.
+pub fn KubeClient.config_maps(client: KubeClient, ns: str) -> ResourceClient<ConfigMap> {
+    ResourceClient { client: client.clone(), resource: ConfigMap.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a scoped `ResourceClient<Secret>` for namespace `ns`.
+pub fn KubeClient.secrets(client: KubeClient, ns: str) -> ResourceClient<Secret> {
+    ResourceClient { client: client.clone(), resource: Secret.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a scoped `ResourceClient<Deployment>` for namespace `ns`.
+pub fn KubeClient.deployments(client: KubeClient, ns: str) -> ResourceClient<Deployment> {
+    ResourceClient { client: client.clone(), resource: Deployment.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a scoped `ResourceClient<Lease>` for namespace `ns`.
+pub fn KubeClient.leases(client: KubeClient, ns: str) -> ResourceClient<Lease> {
+    ResourceClient { client: client.clone(), resource: Lease.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a scoped `ResourceClient<Event>` for namespace `ns`.
+pub fn KubeClient.events(client: KubeClient, ns: str) -> ResourceClient<Event> {
+    ResourceClient { client: client.clone(), resource: Event.api_resource(), ns: ns.clone() }
+}
+
+/// Returns a cluster-scoped `ResourceClient<Namespace>`.
+pub fn KubeClient.namespaces(client: KubeClient) -> ResourceClient<Namespace> {
+    ResourceClient { client: client.clone(), resource: Namespace.api_resource(), ns: "" }
+}

@@ -366,3 +366,336 @@ test "parse_watch_events decodes ADDED, MODIFIED, DELETED, BOOKMARK, and ERROR" 
         .None => assert false,
     }
 }
+
+test "typed resource decoding handles all 7 core models and ignores extra fields" {
+    let ns: Namespace = Namespace.from_json(
+        "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"ops\",\"labels\":{\"env\":\"prod\"}},\"unknownTop\":true}",
+    )?
+    assert ns.metadata.name == "ops"
+    assert ns.metadata.labels.lookup("env") == .Some("prod")
+
+    let cm: ConfigMap = ConfigMap.from_json(
+        "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"app-cfg\",\"namespace\":\"ops\"},\"data\":{\"MODE\":\"fast\",\"RETRIES\":\"3\"},\"immutable\":true}",
+    )?
+    assert cm.metadata.name == "app-cfg"
+    assert cm.metadata.r#namespace == "ops"
+    assert cm.data.lookup("MODE") == .Some("fast")
+    assert cm.data.lookup("RETRIES") == .Some("3")
+    assert cm.data_raw.contains("\"MODE\":\"fast\"")
+
+    let sec: Secret = Secret.from_json(
+        "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{\"name\":\"tls-cert\",\"namespace\":\"ops\"},\"type\":\"kubernetes.io/tls\",\"data\":{\"tls.crt\":\"AAAA\"}}",
+    )?
+    assert sec.metadata.name == "tls-cert"
+    assert sec.secret_type == "kubernetes.io/tls"
+
+    let pod: Pod = Pod.from_json(
+        "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"web-0\",\"namespace\":\"default\",\"resourceVersion\":\"12\",\"finalizers\":[\"test/fin\"],\"ownerReferences\":[{\"apiVersion\":\"apps/v1\",\"kind\":\"ReplicaSet\",\"name\":\"web\",\"uid\":\"u1\",\"controller\":true}]},\"spec\":{\"nodeName\":\"node-a\",\"extra\":123},\"status\":{\"phase\":\"Running\",\"podIP\":\"10.0.0.2\"}}",
+    )?
+    assert pod.metadata.name == "web-0"
+    assert pod.metadata.resource_version == "12"
+    assert pod.metadata.finalizers.len() == 1u64
+    assert pod.metadata.owner_references.len() == 1u64
+    assert pod.metadata.owner_references[0u64].controller == .Some(true)
+    assert pod.phase == "Running"
+    assert pod.node_name == .Some("node-a")
+
+    let dep: Deployment = Deployment.from_json(
+        "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{\"name\":\"api\",\"namespace\":\"ops\"},\"spec\":{\"replicas\":3,\"paused\":false},\"status\":{\"readyReplicas\":2,\"availableReplicas\":2}}",
+    )?
+    assert dep.metadata.name == "api"
+    assert dep.replicas == 3i64
+    assert dep.ready_replicas == 2i64
+
+    let lease: Lease = Lease.from_json(
+        "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"ctrl\",\"namespace\":\"kube-system\",\"resourceVersion\":\"7\"},\"spec\":{\"holderIdentity\":\"pod-1\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T10:00:00Z\",\"renewTime\":\"2026-12-23T10:00:05Z\",\"leaseTransitions\":2}}",
+    )?
+    assert lease.metadata.name == "ctrl"
+    assert lease.holder_identity == .Some("pod-1")
+    assert lease.lease_duration_seconds == .Some(15i64)
+    assert lease.lease_transitions == .Some(2i64)
+
+    let ev: Event = Event.from_json(
+        "{\"apiVersion\":\"v1\",\"kind\":\"Event\",\"metadata\":{\"name\":\"ev-1\",\"namespace\":\"default\"},\"reason\":\"Pulled\",\"message\":\"Successfully pulled image\",\"type\":\"Normal\",\"count\":1}",
+    )?
+    assert ev.metadata.name == "ev-1"
+    assert ev.reason == "Pulled"
+    assert ev.message == "Successfully pulled image"
+    assert ev.event_type == "Normal"
+}
+
+test "scoped ResourceClient helpers list, get, delete, and watch_once" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods?resourceVersion=101&watch=true" },
+            200u16,
+            "{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"105\"}}}\n{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"name\":\"p3\",\"resourceVersion\":\"106\"},\"status\":{\"phase\":\"Pending\"}}}\n",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods" },
+            200u16,
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"101\"},\"items\":[{\"metadata\":{\"name\":\"p1\",\"namespace\":\"default\",\"resourceVersion\":\"100\"},\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\"}},{\"metadata\":{\"name\":\"p2\",\"namespace\":\"default\",\"resourceVersion\":\"101\"},\"status\":{\"phase\":\"Pending\"}}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/default/pods/p1" },
+            200u16,
+            "{\"metadata\":{\"name\":\"p1\",\"namespace\":\"default\"},\"spec\":{\"nodeName\":\"n1\"},\"status\":{\"phase\":\"Running\"}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Delete,
+            .Exact { path: "/api/v1/namespaces/default/pods/p1" },
+            200u16,
+            "{\"kind\":\"Status\",\"status\":\"Success\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces" },
+            200u16,
+            "{\"apiVersion\":\"v1\",\"kind\":\"NamespaceList\",\"metadata\":{\"resourceVersion\":\"5\"},\"items\":[{\"metadata\":{\"name\":\"default\"}},{\"metadata\":{\"name\":\"kube-system\"}}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/ops/configmaps" },
+            200u16,
+            "{\"items\":[{\"metadata\":{\"name\":\"cfg\"},\"data\":{\"k\":\"v\"}}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/ops/secrets" },
+            200u16,
+            "{\"items\":[{\"metadata\":{\"name\":\"s1\"},\"type\":\"Opaque\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/apis/apps/v1/namespaces/ops/deployments" },
+            200u16,
+            "{\"items\":[{\"metadata\":{\"name\":\"d1\"},\"spec\":{\"replicas\":4},\"status\":{\"readyReplicas\":3}}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/api/v1/namespaces/ops/events" },
+            200u16,
+            "{\"items\":[{\"metadata\":{\"name\":\"e1\"},\"reason\":\"Started\",\"message\":\"ok\",\"type\":\"Normal\"}]}",
+        ))
+
+    let client: KubeClient = KubeClient.new(KubeConfig.new("https://k8s.stub:6443"))
+
+    provide {
+        http.Client.Stub(move stub_cfg),
+    } {
+        let pods: ResourceList<Pod> = client.pods("default").list()?
+        assert pods.metadata.resource_version == "101"
+        assert pods.items.len() == 2u64
+        assert pods.items[0u64].metadata.name == "p1"
+        assert pods.items[0u64].phase == "Running"
+        assert pods.items[0u64].node_name == .Some("n1")
+        assert pods.items[1u64].node_name == .None
+
+        let one: Pod = client.pods("default").get("p1")?
+        assert one.metadata.name == "p1"
+        assert client.pods("default").delete("p1")?.contains("Success")
+
+        let w_events: Vec<WatchEvent> = client.pods("default").watch_once("101")?
+        assert w_events.len() == 2u64
+        assert w_events[0u64].kind == .Bookmark
+        assert w_events[1u64].kind == .Added
+
+        let nss: ResourceList<Namespace> = client.namespaces().list()?
+        assert nss.items.len() == 2u64
+        assert nss.items[1u64].metadata.name == "kube-system"
+
+        assert client.config_maps("ops").list()?.items[0u64].data.lookup("k") == .Some("v")
+        assert client.secrets("ops").list()?.items[0u64].secret_type == "Opaque"
+        assert client.deployments("ops").list()?.items[0u64].ready_replicas == 3i64
+        assert client.events("ops").list()?.items[0u64].reason == "Started"
+    }
+}
+
+test "WatchState tracks bookmarks and recovers from 410 Gone with relist" {
+    // 1. Unit test apply_watch_events with BOOKMARK + ADDED + ERROR(410).
+    let state: WatchState = WatchState.with_resource_version("10")
+    let ndjson: str = """
+{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"15"}}}
+{"type":"ADDED","object":{"metadata":{"name":"a","resourceVersion":"16"}}}
+"""
+    let evs: Vec<WatchEvent> = parse_watch_events(ndjson)?
+    match apply_watch_events(mut state, evs)? {
+        WatchStepOutcome.Events { events } => {
+            assert events.len() == 1u64
+            assert events[0u64].kind == .Added
+        },
+        WatchStepOutcome.RelistNeeded { .. } => assert false,
+    }
+    assert state.resource_version == .Some("16")
+
+    let err_410: Vec<WatchEvent> = parse_watch_events(
+        "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"too old\",\"reason\":\"Expired\",\"code\":410}}",
+    )?
+    match apply_watch_events(mut state, err_410)? {
+        WatchStepOutcome.RelistNeeded { reason } => {
+            assert reason == "too old"
+        },
+        WatchStepOutcome.Events { .. } => assert false,
+    }
+    assert state.resource_version == .None
+
+    // 2. Integration test list_watch_step: LIST -> WATCH (410 Gone) -> clears rv -> LIST again.
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods?resourceVersion=200&watch=true" },
+            410u16,
+            "{\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"too old resource version: 200\",\"reason\":\"Expired\",\"code\":410}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Target { target: "/api/v1/namespaces/default/pods" },
+            200u16,
+            "{\"metadata\":{\"resourceVersion\":\"200\"},\"items\":[{\"metadata\":{\"name\":\"web-0\",\"resourceVersion\":\"200\"}}]}",
+        ))
+    let client: KubeClient = KubeClient.new(KubeConfig.new("https://k8s.stub:6443"))
+    let pods_res: ApiResource = Pod.api_resource()
+    let loop_state: WatchState = WatchState.new()
+
+    provide {
+        http.Client.Stub(move stub_cfg),
+    } {
+        // Initial LIST advances resource_version to "200".
+        match list_watch_step(client, pods_res, "default", ListOptions.default(), mut loop_state)? {
+            WatchStepOutcome.Events { events } => {
+                assert events.len() == 1u64
+                assert events[0u64].kind == .Added
+            },
+            WatchStepOutcome.RelistNeeded { .. } => assert false,
+        }
+        assert loop_state.resource_version == .Some("200")
+
+        // WATCH hits HTTP 410 Gone -> clears resource_version and requests relist.
+        match list_watch_step(client, pods_res, "default", ListOptions.default(), mut loop_state)? {
+            WatchStepOutcome.RelistNeeded { reason } => {
+                assert reason.contains("too old")
+            },
+            WatchStepOutcome.Events { .. } => assert false,
+        }
+        assert loop_state.resource_version == .None
+
+        // Next step automatically relists instead of watching with an expired rv.
+        match list_watch_step(client, pods_res, "default", ListOptions.default(), mut loop_state)? {
+            WatchStepOutcome.Events { events } => {
+                assert events.len() == 1u64
+            },
+            WatchStepOutcome.RelistNeeded { .. } => assert false,
+        }
+        assert loop_state.resource_version == .Some("200")
+    }
+}
+
+test "Lease leader election handles acquire (404), renew, conflict, and expired takeover" {
+    let cfg: LeaseConfig = LeaseConfig {
+        name: "vessel-leader",
+        r#namespace: "ops",
+        identity: "node-a",
+        duration_seconds: 15i64,
+    }
+    let client: KubeClient = KubeClient.new(KubeConfig.new("https://k8s.stub:6443"))
+
+    // 1. 404 -> create Lease (Acquired).
+    let stub_create: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            404u16,
+            "{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"message\":\"not found\",\"code\":404}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases" },
+            201u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"1\"},\"spec\":{\"holderIdentity\":\"node-a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:00Z\",\"renewTime\":\"2026-12-23T12:00:00Z\",\"leaseTransitions\":0}}",
+        ))
+    provide {
+        http.Client.Stub(move stub_create),
+    } {
+        match try_acquire_or_renew_at(client, cfg, "2026-12-23T12:00:00Z")? {
+            LeaseOutcome.Acquired { lease } => {
+                assert lease.holder_identity == .Some("node-a")
+                assert lease.lease_transitions == .Some(0i64)
+            },
+            _ => assert false,
+        }
+    }
+
+    // 2. Same holder -> renew Lease (Renewed).
+    let stub_renew: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            200u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"1\"},\"spec\":{\"holderIdentity\":\"node-a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:00Z\",\"renewTime\":\"2026-12-23T12:00:00Z\",\"leaseTransitions\":0}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Put,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            200u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"2\"},\"spec\":{\"holderIdentity\":\"node-a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:00Z\",\"renewTime\":\"2026-12-23T12:00:05Z\",\"leaseTransitions\":0}}",
+        ))
+    provide {
+        http.Client.Stub(move stub_renew),
+    } {
+        match try_acquire_or_renew_at(client, cfg, "2026-12-23T12:00:05Z")? {
+            LeaseOutcome.Renewed { lease } => {
+                assert lease.metadata.resource_version == "2"
+                assert lease.renew_time == .Some("2026-12-23T12:00:05Z")
+            },
+            _ => assert false,
+        }
+    }
+
+    // 3. Different non-expired holder -> HeldByOther.
+    let stub_held: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            200u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"3\"},\"spec\":{\"holderIdentity\":\"node-b\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:00Z\",\"renewTime\":\"2026-12-23T12:00:05Z\",\"leaseTransitions\":1}}",
+        ))
+    provide {
+        http.Client.Stub(move stub_held),
+    } {
+        match try_acquire_or_renew_at(client, cfg, "2026-12-23T12:00:10Z")? {
+            LeaseOutcome.HeldByOther { holder, .. } => {
+                assert holder == "node-b"
+            },
+            _ => assert false,
+        }
+    }
+
+    // 4. Different expired holder -> takeover (Acquired, leaseTransitions incremented).
+    let stub_takeover: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Get,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            200u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"3\"},\"spec\":{\"holderIdentity\":\"node-b\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:00Z\",\"renewTime\":\"2026-12-23T12:00:05Z\",\"leaseTransitions\":1}}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Put,
+            .Exact { path: "/apis/coordination.k8s.io/v1/namespaces/ops/leases/vessel-leader" },
+            200u16,
+            "{\"metadata\":{\"name\":\"vessel-leader\",\"namespace\":\"ops\",\"resourceVersion\":\"4\"},\"spec\":{\"holderIdentity\":\"node-a\",\"leaseDurationSeconds\":15,\"acquireTime\":\"2026-12-23T12:00:30Z\",\"renewTime\":\"2026-12-23T12:00:30Z\",\"leaseTransitions\":2}}",
+        ))
+    provide {
+        http.Client.Stub(move stub_takeover),
+    } {
+        match try_acquire_or_renew_at(client, cfg, "2026-12-23T12:00:30Z")? {
+            LeaseOutcome.Acquired { lease } => {
+                assert lease.holder_identity == .Some("node-a")
+                assert lease.lease_transitions == .Some(2i64)
+            },
+            _ => assert false,
+        }
+    }
+}

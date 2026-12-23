@@ -1,0 +1,148 @@
+/// Watch state tracking, bookmark handling, and `410 Gone` relist recovery (`namespace vessel`).
+namespace vessel
+
+/// Tracks the latest Kubernetes `resourceVersion` across `LIST` and `WATCH` steps.
+@derive(std.Eq, std.Show)
+pub struct WatchState {
+    pub resource_version: Option<str> = .None,
+}
+
+/// Constructs an empty `WatchState` (the next `list_watch_step` will perform an initial `LIST`).
+pub fn WatchState.new() -> WatchState {
+    WatchState {}
+}
+
+/// Constructs a `WatchState` seeded with `resource_version`.
+pub fn WatchState.with_resource_version(rv: str) -> WatchState {
+    let rv_opt: Option<str> = if rv.len() > 0u64 { .Some(rv.clone()) } else { .None }
+    WatchState { resource_version: rv_opt }
+}
+
+/// Clears the tracked `resource_version`, forcing a relist on the next step.
+pub fn WatchState.clear(mut state: WatchState) {
+    state.resource_version = .None
+}
+
+/// Updates `state.resource_version` from a `LIST` response's `ListMeta` when non-empty.
+pub fn WatchState.observe_list_meta(mut state: WatchState, meta: ListMeta) {
+    if meta.resource_version.len() > 0u64 {
+        state.resource_version = .Some(meta.resource_version.clone())
+    }
+}
+
+/// Result of processing a batch of watch events or executing one `list_watch_step`.
+@derive(std.Eq, std.Show)
+pub enum WatchStepOutcome {
+    /// Object events to deliver to callers (`BOOKMARK` events are consumed internally).
+    Events { events: Vec<WatchEvent> },
+    /// Server reported `410 Gone` (HTTP or `ERROR` watch event); `state.resource_version` has been cleared.
+    RelistNeeded { reason: str },
+}
+
+/// Applies decoded watch events to `state`:
+/// - `BOOKMARK` updates `state.resource_version` without emitting an object event.
+/// - `ERROR` with `code == 410` clears `state.resource_version` and returns `RelistNeeded`.
+/// - Other `ERROR` events fail with `KubeError.ApiStatus`.
+/// - `ADDED`, `MODIFIED`, `DELETED`, and `Unknown` update `state.resource_version` (when present)
+///   and are returned in `WatchStepOutcome.Events`.
+pub fn apply_watch_events(mut state: WatchState, raw_events: Vec<WatchEvent>) -> WatchStepOutcome fails { KubeError } {
+    let out: Vec<WatchEvent> = []
+    for i in 0u64..raw_events.len() {
+        let ev: WatchEvent = raw_events[i].clone()
+        match ev.kind {
+            WatchEventKind.Bookmark => {
+                if extract_resource_version_raw(ev.raw_object) is .Some(rv) {
+                    state.resource_version = .Some(rv)
+                }
+            },
+            WatchEventKind.Error => {
+                let st: Status = Status.from_json(ev.raw_object)?
+                if st.code == 410u16 {
+                    state.clear()
+                    let reason: str = if st.message.len() > 0u64 { st.message } else { st.reason }
+                    return WatchStepOutcome.RelistNeeded { reason }
+                }
+                fail KubeError.ApiStatus {
+                    code: st.code,
+                    reason: st.reason,
+                    message: st.message,
+                    status: st.status,
+                }
+            },
+            _ => {
+                if extract_resource_version_raw(ev.raw_object) is .Some(rv) {
+                    state.resource_version = .Some(rv)
+                }
+                out.push(ev)
+            },
+        }
+    }
+    WatchStepOutcome.Events { events: out }
+}
+
+/// Converts a raw Kubernetes `LIST` JSON body into synthetic `Added` watch events
+/// and updates `state.resource_version` from `metadata.resourceVersion`.
+priv fn apply_list_response(mut state: WatchState, raw_list: str) -> WatchStepOutcome fails { KubeError } {
+    let v: std.json.Value = parse_json_object(raw_list, "list response")?
+    if v.get_view("metadata") is .Some(mv) {
+        state.observe_list_meta(ListMeta.from_value(mv))
+    }
+    let out: Vec<WatchEvent> = []
+    if v.get_view("items") is .Some(arr) {
+        for i in 0u64..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                out.push(WatchEvent {
+                    kind: .Added,
+                    event_type: "ADDED",
+                    raw_object: item.encode(),
+                })
+            }
+        }
+    }
+    WatchStepOutcome.Events { events: out }
+}
+
+/// Performs one `LIST` or `WATCH` step against `res`:
+/// - When `state.resource_version` is `.None`, sends a `LIST` request, advances
+///   `state.resource_version`, and returns list items as synthetic `Added` events.
+/// - When `state.resource_version` is `.Some(rv)`, sends a `WATCH` request from `rv`
+///   and runs `apply_watch_events`.
+/// - On HTTP `410 Gone`, clears `state.resource_version` and returns `RelistNeeded`.
+pub fn list_watch_step(
+    client: KubeClient,
+    res: ApiResource,
+    ns: str,
+    opts: ListOptions,
+    mut state: WatchState,
+) -> WatchStepOutcome needs { http.Client } fails { KubeError } {
+    match state.resource_version {
+        .None => {
+            let list_opts: ListOptions = opts.clone()
+            list_opts.watch = false
+            let body: str = match (try client.list_raw(res, ns, list_opts)) {
+                .Ok(b) => b,
+                .Err(KubeError.Gone { message }) => {
+                    state.clear()
+                    return WatchStepOutcome.RelistNeeded { reason: message.clone() }
+                },
+                .Err(err) => fail err,
+            }
+            apply_list_response(mut state, body)?
+        },
+        .Some(rv) => {
+            let watch_opts: ListOptions = opts.clone()
+            watch_opts.resource_version = rv.clone()
+            watch_opts.watch = true
+            let body: str = match (try client.list_raw(res, ns, watch_opts)) {
+                .Ok(b) => b,
+                .Err(KubeError.Gone { message }) => {
+                    state.clear()
+                    return WatchStepOutcome.RelistNeeded { reason: message.clone() }
+                },
+                .Err(err) => fail err,
+            }
+            let events: Vec<WatchEvent> = parse_watch_events(body)?
+            apply_watch_events(mut state, events)?
+        },
+    }
+}

@@ -1,0 +1,153 @@
+/// Minimal `coordination.k8s.io/v1` `Lease`-based leader election helper (`namespace vessel`).
+namespace vessel
+
+/// Configuration for a leader election `Lease`.
+@derive(std.Eq, std.Show)
+pub struct LeaseConfig {
+    pub name: str,
+    pub r#namespace: str,
+    pub identity: str,
+    pub duration_seconds: i64 = 15i64,
+}
+
+/// Result of a single leader election acquire/renew attempt.
+@derive(std.Eq)
+pub enum LeaseOutcome {
+    /// Caller created a new `Lease` or took over an expired/empty one.
+    Acquired { lease: Lease },
+    /// Caller already held the `Lease` and renewed its `renewTime`.
+    Renewed { lease: Lease },
+    /// Another non-expired holder currently owns the `Lease`.
+    HeldByOther { holder: str, lease: Lease },
+}
+
+/// Returns `true` when `lease` has no holder, missing/unparseable timestamp,
+/// or `now_rfc3339 >= renewTime (or acquireTime) + leaseDurationSeconds`.
+pub fn lease_is_expired(lease: Lease, now_rfc3339: str) -> bool {
+    let holder: str = lease.holder_identity ?? ""
+    if holder.len() == 0u64 {
+        return true
+    }
+    let ref_time_str: str = match lease.renew_time {
+        .Some(t) if t.len() > 0u64 => t,
+        _ => match lease.acquire_time {
+            .Some(t) if t.len() > 0u64 => t,
+            _ => return true,
+        },
+    }
+    let ref_ts: std.time.Timestamp = match (try std.time.parse_rfc3339(ref_time_str)) {
+        .Ok(ts) => ts,
+        .Err(_) => return true,
+    }
+    let now_ts: std.time.Timestamp = match (try std.time.parse_rfc3339(now_rfc3339)) {
+        .Ok(ts) => ts,
+        .Err(_) => return true,
+    }
+    let duration_secs: i64 = lease.lease_duration_seconds ?? 15i64
+    let expiry_ts: std.time.Timestamp = match (try std.time.add(ref_ts, std.time.seconds(duration_secs))) {
+        .Ok(ts) => ts,
+        .Err(_) => return false,
+    }
+    now_ts >= expiry_ts
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push(std.json.encode<str>(s))
+}
+
+/// Serializes a `coordination.k8s.io/v1` `Lease` object to JSON.
+pub fn build_lease_json(
+    cfg: LeaseConfig,
+    now_rfc3339: str,
+    acquire_time: str,
+    resource_version: str,
+    transitions: i64,
+) -> str {
+    let out: str = "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":"
+    push_json_str(mut out, cfg.name)
+    out.push(",\"namespace\":")
+    push_json_str(mut out, cfg.r#namespace)
+    if resource_version.len() > 0u64 {
+        out.push(",\"resourceVersion\":")
+        push_json_str(mut out, resource_version)
+    }
+    out.push("},\"spec\":{\"holderIdentity\":")
+    push_json_str(mut out, cfg.identity)
+    out.push(",\"leaseDurationSeconds\":${cfg.duration_seconds},\"acquireTime\":")
+    push_json_str(mut out, acquire_time)
+    out.push(",\"renewTime\":")
+    push_json_str(mut out, now_rfc3339)
+    out.push(",\"leaseTransitions\":${transitions}}}")
+    out
+}
+
+/// Attempts one acquire-or-renew cycle against the API server using an explicit
+/// RFC 3339 timestamp `now_rfc3339` (ideal for deterministic unit tests):
+/// - `404 Not Found`: creates the `Lease` and returns `LeaseOutcome.Acquired`.
+/// - Matching `holder_identity`: updates `renewTime` and returns `LeaseOutcome.Renewed`.
+/// - Empty or expired holder: takes over, increments `leaseTransitions`, returns `LeaseOutcome.Acquired`.
+/// - Valid lease held by another identity: returns `LeaseOutcome.HeldByOther`.
+pub fn try_acquire_or_renew_at(
+    client: KubeClient,
+    cfg: LeaseConfig,
+    now_rfc3339: str,
+) -> LeaseOutcome needs { http.Client } fails { KubeError } {
+    let leases: ResourceClient<Lease> = client.leases(cfg.r#namespace)
+    let existing: Lease = match (try leases.get(cfg.name)) {
+        .Ok(l) => l.clone(),
+        .Err(err) if err.is_not_found() => {
+            let body: str = build_lease_json(cfg, now_rfc3339, now_rfc3339, "", 0i64)
+            let created: Lease = leases.create_raw(body)?
+            return LeaseOutcome.Acquired { lease: created }
+        },
+        .Err(err) => fail err,
+    }
+    let holder: str = match existing.holder_identity {
+        .Some(h) => h.clone(),
+        .None => "",
+    }
+    if holder == cfg.identity {
+        let acq: str = match existing.acquire_time {
+            .Some(t) if t.len() > 0u64 => t,
+            _ => now_rfc3339.clone(),
+        }
+        let transitions: i64 = existing.lease_transitions ?? 0i64
+        let body: str = build_lease_json(cfg, now_rfc3339, acq, existing.metadata.resource_version, transitions)
+        let renewed: Lease = leases.replace_raw(cfg.name, body)?
+        return LeaseOutcome.Renewed { lease: renewed }
+    }
+    if holder.len() == 0u64 || lease_is_expired(existing, now_rfc3339) {
+        let next_transitions: i64 = (existing.lease_transitions ?? 0i64) + 1i64
+        let body: str = build_lease_json(cfg, now_rfc3339, now_rfc3339, existing.metadata.resource_version, next_transitions)
+        let taken: Lease = leases.replace_raw(cfg.name, body)?
+        return LeaseOutcome.Acquired { lease: taken }
+    }
+    LeaseOutcome.HeldByOther { holder, lease: existing }
+}
+
+priv fn current_rfc3339() -> str needs { std.sys.Clock } fails { KubeError } {
+    let epoch: std.time.Timestamp = try {
+        std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    } catch {
+        err => fail KubeError.Config { message: std.text.show(err) },
+    }
+    let ns: i64 = std.time.wall_ns()
+    if ns < 0i64 {
+        fail KubeError.Config { message: "system clock is before Unix epoch" }
+    }
+    let now: std.time.Timestamp = try {
+        std.time.add(epoch, std.time.nanos(ns.to_u64()))?
+    } catch {
+        err => fail KubeError.Config { message: std.text.show(err) },
+    }
+    std.time.format_rfc3339(now)
+}
+
+/// Attempts one acquire-or-renew cycle using the current wall-clock UTC time.
+pub fn try_acquire_or_renew(
+    client: KubeClient,
+    cfg: LeaseConfig,
+) -> LeaseOutcome needs { http.Client, std.sys.Clock } fails { KubeError } {
+    let now: str = current_rfc3339()?
+    try_acquire_or_renew_at(client, cfg, now)?
+}
