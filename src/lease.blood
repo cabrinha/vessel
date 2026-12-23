@@ -125,6 +125,31 @@ pub fn try_acquire_or_renew_at(
     LeaseOutcome.HeldByOther { holder, lease: existing }
 }
 
+priv fn truncate_rfc3339_to_micros(ts: str) -> str {
+    let n: u64 = ts.len()
+    let dot: Option<u64> = .None
+    for i in 0..n {
+        if ts.byte(i) == 46u8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(dot_idx) = dot else {
+        return ts.clone()
+    }
+    let end_idx: u64 = n
+    if n > 0u64 && ts.byte(n - 1u64) == 90u8 {
+        end_idx = n - 1u64
+    }
+    let frac_len: u64 = end_idx.saturating_sub(dot_idx + 1u64)
+    if frac_len <= 6u64 {
+        return ts.clone()
+    }
+    let b: Vec<u8> = std.bytes.of_str(ts)
+    let prefix: str = std.text.from_utf8_slice(b[0u64..dot_idx + 7u64]) ?? ts.clone()
+    "${prefix}Z"
+}
+
 priv fn current_rfc3339() -> str needs { std.sys.Clock } fails { KubeError } {
     let epoch: std.time.Timestamp = try {
         std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
@@ -140,7 +165,7 @@ priv fn current_rfc3339() -> str needs { std.sys.Clock } fails { KubeError } {
     } catch {
         err => fail KubeError.Config { message: std.text.show(err) },
     }
-    std.time.format_rfc3339(now)
+    truncate_rfc3339_to_micros(std.time.format_rfc3339(now))
 }
 
 /// Attempts one acquire-or-renew cycle using the current wall-clock UTC time.
