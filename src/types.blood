@@ -77,7 +77,7 @@ pub struct OwnerReference {
 }
 
 /// Kubernetes `ObjectMeta` common to all persisted resources.
-@derive(std.Eq)
+@derive(std.Eq, std.Show)
 pub struct ObjectMeta {
     pub name: str = "",
     pub r#namespace: str = "",

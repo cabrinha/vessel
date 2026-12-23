@@ -21,7 +21,7 @@
 No `--name` flag needed — `vessel` is a valid Blood package identifier:
 
 ```sh
-blood pkg add github:cabrinha/vessel@v0.2.0
+blood pkg add github:cabrinha/vessel@v0.2.3
 ```
 
 ## Quick start
@@ -31,6 +31,24 @@ let cfg: vessel.KubeConfig = vessel.KubeConfig.from_env()?
 let client: vessel.KubeClient = vessel.KubeClient.new(move cfg)
 
 let pods: vessel.ResourceList<vessel.Pod> = client.pods("default").list()?
+```
+
+### Local dev (`kubectl proxy`)
+
+Blood's default `http.Client.Live` refuses cleartext `http://` and private/loopback IPs. When talking to `kubectl proxy --port=8001`, provide `http.ClientFetch` explicitly:
+
+```blood
+let fetch_cfg = http.ClientFetchConfig {
+    allow_http: true,
+    allow_private_ips: true,
+}
+provide {
+    http.DnsLookup,
+    http.ClientFetch(fetch_cfg),
+} {
+    let client = vessel.KubeClient.new(vessel.KubeConfig.new("http://127.0.0.1:8001"))
+    let pods = client.pods("default").list()?
+}
 ```
 
 ## What's included

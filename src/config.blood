@@ -6,7 +6,7 @@
 ///   built on Blood's `yaml` package
 /// - Automatic environment selection (`KubeConfig.from_env`)
 ///
-/// Note (Blood `0.0.19` constraint): `ca_cert_pem` is parsed and preserved on `KubeConfig` for
+/// Note (Blood `0.0.21` constraint): `ca_cert_pem` is parsed and preserved on `KubeConfig` for
 /// completeness and future transport support, but `http.Client.Live` / `http.ClientFetch` currently
 /// load TLS trust anchors only from `std.sys.TlsRoots` (`tls.TrustStore.system()`). Custom CA PEM
 /// bundles and client-certificate mTLS are not yet exposed on `http.ClientFetchConfig`.

@@ -11,7 +11,7 @@ pub struct LeaseConfig {
 }
 
 /// Result of a single leader election acquire/renew attempt.
-@derive(std.Eq)
+@derive(std.Eq, std.Show)
 pub enum LeaseOutcome {
     /// Caller created a new `Lease` or took over an expired/empty one.
     Acquired { lease: Lease },
