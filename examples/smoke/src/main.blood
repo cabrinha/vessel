@@ -1,0 +1,82 @@
+/// Live Kubernetes smoke test for `vessel` (intended to run against `kubectl proxy`).
+///
+/// Usage:
+///   kubectl proxy --address=127.0.0.1 --port=18001 &
+///   blood build --release -o ./vessel_smoke && ./vessel_smoke
+namespace vessel_smoke
+
+priv fn out_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let fetch_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    let result: Result<(), vessel.KubeError> = provide {
+        http.DnsLookup,
+        http.ClientFetch(fetch_cfg),
+    } {
+        try {
+            run()?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+    }
+    match result {
+        .Ok(_) => 0u8,
+        .Err(err) => {
+            out_line("vessel_smoke FAILED: ${err}")
+            1u8
+        },
+    }
+}
+
+priv fn run() needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { vessel.KubeError } {
+    let client = vessel.KubeClient.new(vessel.KubeConfig.new("http://127.0.0.1:18001"))
+
+    // 1. List namespaces
+    let namespaces = client.namespaces().list()?
+    out_line("Namespaces (${namespaces.items.len()}):")
+    for i in 0..namespaces.items.len() {
+        out_line("  - ${namespaces.items[i].metadata.name}")
+    }
+
+    // 2. List pods in kube-system (present on every Kubernetes / kind / k3s cluster)
+    let pods = client.pods("kube-system").list()?
+    out_line("kube-system pods (${pods.items.len()}):")
+    for i in 0..pods.items.len() {
+        let p = pods.items[i]
+        out_line("  - ${p.metadata.name} [${p.phase}]")
+    }
+
+    // 3. Lease acquire -> renew -> delete in default
+    let lease_cfg = vessel.LeaseConfig {
+        name: "vessel-smoke-lease",
+        r#namespace: "default",
+        identity: "vessel-smoke",
+        duration_seconds: 30i64,
+    }
+    let acq = vessel.try_acquire_or_renew(client, lease_cfg)?
+    out_line("Lease first call: ${acq}")
+    let ren = vessel.try_acquire_or_renew(client, lease_cfg)?
+    out_line("Lease second call: ${ren}")
+    let _ = client.leases("default").delete("vessel-smoke-lease")?
+    out_line("Lease deleted cleanly.")
+
+    // 4. WatchState + list_watch_step (LIST -> WATCH) on kube-system ConfigMaps
+    let ws = vessel.WatchState.new()
+    let cm_res = vessel.ApiResource.core("v1", "configmaps", true)
+    let wopts = vessel.ListOptions {
+        timeout_seconds: .Some(2u64),
+        ..vessel.ListOptions.default()
+    }
+    let out1 = vessel.list_watch_step(client, cm_res, "kube-system", wopts, mut ws)?
+    out_line("Watch step 1 (LIST) rv=${ws.resource_version} ok=${out1 is .Events}")
+    let out2 = vessel.list_watch_step(client, cm_res, "kube-system", wopts, mut ws)?
+    out_line("Watch step 2 (WATCH) rv=${ws.resource_version} ok=${out2 is .Events}")
+
+    out_line("vessel_smoke OK")
+}
