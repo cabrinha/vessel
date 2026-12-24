@@ -1,7 +1,7 @@
 Package {
     name: "vessel_smoke"
     entry: "vessel_smoke.main"
-    toolchain: "0.0.21"
+    toolchain: "0.0.22"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vessel", source: .Git { url: "https://github.com/cabrinha/vessel.git", tag: "v0.2.3" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
