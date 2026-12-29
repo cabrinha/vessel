@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/cabrinha/vessel.svg)](https://bloodpkg.org/pkg/cabrinha/vessel/)
+
 <p align="center">
   <img src="assets/logo.png" width="160" alt="vessel logo">
 </p>
